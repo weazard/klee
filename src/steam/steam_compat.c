@@ -14,7 +14,10 @@
 static void expose_path(KleeMountTable *mt, const char *path, bool allow_dev_shm)
 {
     KleeMount *mount = klee_mount_table_resolve(mt, path);
-    if (mount && !(allow_dev_shm && mount->type == MOUNT_DEV))
+    /* Steam needs host shared memory through an ordinary --dev /dev.
+     * Respect a direct /dev/shm mount or an explicitly read-only /dev. */
+    if (mount && (!allow_dev_shm || mount->type != MOUNT_DEV ||
+                  mount->is_readonly || klee_mount_table_resolve(mt, "/dev") != mount))
         return;
     if (access(path, F_OK) == 0 &&
         klee_mount_table_add(mt, MOUNT_BIND_RW, path, path, false, 0755) == 0)

@@ -47,7 +47,7 @@ NS_SRCS   = src/ns/pid_ns.c src/ns/user_ns.c src/ns/ipc_ns.c \
 INTERCEPT_SRCS = src/intercept/intercept.c src/intercept/seccomp_notif.c \
                  src/intercept/ptrace_backend.c src/intercept/filter.c
 PROCESS_SRCS   = src/process/process.c src/process/event.c \
-                 src/process/memory.c src/process/regs.c
+                 src/process/memory.c src/process/regs.c src/process/scratch.c
 SYSCALL_SRCS   = src/syscall/dispatch.c src/syscall/enter.c \
                  src/syscall/exit.c src/syscall/handlers.c \
                  src/syscall/exec_shim.c src/syscall/sysnum32.c \
@@ -70,7 +70,8 @@ ALL_OBJS  = $(ALL_SRCS:.c=.o)
 # Test sources
 TEST_SRCS = tests/test_cli.c tests/test_radix_tree.c tests/test_mount_table.c \
             tests/test_path_resolve.c tests/test_pid_ns.c tests/test_user_ns.c \
-            tests/test_fd_table.c tests/test_filter32.c tests/test_process.c
+            tests/test_fd_table.c tests/test_filter32.c tests/test_process.c \
+            tests/test_ptrace_memory.c
 TEST_BINS = $(TEST_SRCS:.c=)
 
 # Build targets
@@ -140,8 +141,11 @@ tests/test_fd_table: tests/test_fd_table.c src/fs/fd_table.o $(COMMON_TEST_OBJS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # --wrap lets the test make malloc/calloc fail
-tests/test_process: tests/test_process.c src/process/process.o src/ns/user_ns.o $(FS_TEST_OBJS) src/fuse/fuse_mountinfo.o src/config.o $(COMMON_TEST_OBJS)
+tests/test_process: tests/test_process.c src/process/process.o src/process/scratch.o src/process/regs.o src/ns/user_ns.o $(FS_TEST_OBJS) src/fuse/fuse_mountinfo.o src/config.o $(COMMON_TEST_OBJS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDFLAGS) -Wl,--wrap=malloc -Wl,--wrap=calloc
+
+tests/test_ptrace_memory: tests/test_ptrace_memory.c src/intercept/ptrace_backend.o src/syscall/sysnum32.o $(COMMON_TEST_OBJS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDFLAGS) -Wl,--wrap=process_vm_writev -Wl,--wrap=ptrace
 
 tests/test_filter32: tests/test_filter32.c src/intercept/filter.o src/syscall/sysnum32.o src/syscall/handlers.o $(COMMON_TEST_OBJS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $^ $(LDFLAGS)

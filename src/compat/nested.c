@@ -4,7 +4,7 @@
  *
  * Instead of spawning a nested klee (which can't ptrace under the parent's
  * PTRACE_O_TRACEFORK), parse the nested bwrap argv inline from tracee memory,
- * apply mount operations to the parent's existing mount table, and rewrite
+ * apply mount operations to a copy of the parent's mount table, and rewrite
  * the execve to run the target command directly (skipping bwrap entirely).
  */
 #include "compat/nested.h"
@@ -52,6 +52,7 @@ static int translate_nested_source(KleeProcess *proc, char **source)
         .mount_table = proc->sandbox->mount_table,
         .fd_table = proc->fd_table,
         .tracee_pid = proc->real_pid,
+        .tracee_tgid = proc->real_tgid,
         .vcwd = proc->vcwd,
         .vroot = klee_mount_table_get_root(proc->sandbox->mount_table),
         .flags = 0,
@@ -76,6 +77,7 @@ static int bind_overlay_source(KleeProcess *proc, KleeMountOp *op)
         .mount_table = mt,
         .fd_table = proc->fd_table,
         .tracee_pid = proc->real_pid,
+        .tracee_tgid = proc->real_tgid,
         .vcwd = proc->vcwd,
         .vroot = klee_mount_table_get_root(mt),
     };
@@ -116,7 +118,7 @@ static int bind_overlay_source(KleeProcess *proc, KleeMountOp *op)
  * Translate them to host paths via klee_path_guest_to_host before
  * adding, so the child process can find files on the real filesystem.
  */
-static int apply_nested_mounts(KleeProcess *proc, KleeMountTable *mt, KleeConfig *cfg, pid_t pid)
+static int apply_nested_mounts(KleeProcess *proc, KleeConfig *cfg, pid_t pid)
 {
     size_t count = 0;
 
@@ -193,7 +195,7 @@ static int apply_nested_mounts(KleeProcess *proc, KleeMountTable *mt, KleeConfig
         }
     }
 
-    rc = klee_mount_table_populate(mt, cfg);
+    rc = klee_mount_table_populate(proc->sandbox->mount_table, cfg);
 out:
     for (size_t i = 0; i < local_fd_count; i++)
         close(local_fds[i]);
@@ -353,32 +355,12 @@ int klee_nested_handle_exec(KleeProcess *proc, KleeInterceptor *ic,
 
     /* 5b. Install a separate mount view for the nested command. */
     if (proc->sandbox && proc->sandbox->mount_table && nested_cfg.mount_ops) {
-        KleeMountTable *table = klee_mount_table_clone(proc->sandbox->mount_table);
-        KleeSandbox *child = klee_sandbox_create();
-        if (!table || !child) {
-            klee_mount_table_destroy(table);
-            klee_sandbox_unref(child);
-            ret = -ENOMEM;
+        ret = klee_process_begin_mount_exec(proc);
+        if (ret < 0)
             goto out;
-        }
-        *child = *proc->sandbox;
-        child->ref_count = 1;
-        child->mount_table = table;
-        child->owns_mount_table = true;
-        const char *hostname = proc->sandbox->hostname;
-        child->hostname = hostname ? strdup(hostname) : NULL;
-        rc = hostname && !child->hostname ? -ENOMEM
-                                         : apply_nested_mounts(proc, table, &nested_cfg, pid);
-        if (rc < 0) {
-            klee_sandbox_unref(child);
-            ret = rc;
+        ret = apply_nested_mounts(proc, &nested_cfg, pid);
+        if (ret < 0)
             goto out;
-        }
-        proc->exec_previous_sandbox = proc->sandbox;
-        proc->sandbox = child;
-
-        /* Create host-side mirrors for /run/host mounts added by nested config */
-        klee_mount_table_create_host_mirrors(proc->sandbox->mount_table);
 
         /* Expose GL extension libraries at the standard search path */
         klee_mount_table_apply_gl_extensions(proc->sandbox->mount_table);
@@ -421,6 +403,7 @@ int klee_nested_handle_exec(KleeProcess *proc, KleeInterceptor *ic,
                     .mount_table = proc->sandbox->mount_table,
                     .fd_table = proc->fd_table,
                     .tracee_pid = proc->real_pid,
+                    .tracee_tgid = proc->real_tgid,
                     .vcwd = proc->vcwd,
                     .vroot = klee_mount_table_get_root(
                                  proc->sandbox->mount_table),
@@ -466,6 +449,7 @@ int klee_nested_handle_exec(KleeProcess *proc, KleeInterceptor *ic,
                 .mount_table = proc->sandbox->mount_table,
                 .fd_table = proc->fd_table,
                 .tracee_pid = proc->real_pid,
+                .tracee_tgid = proc->real_tgid,
                 .vcwd = proc->vcwd,
                 .vroot = klee_mount_table_get_root(
                              proc->sandbox->mount_table),

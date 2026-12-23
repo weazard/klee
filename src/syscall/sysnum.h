@@ -82,12 +82,14 @@
 #define KLEE_SYS_futimesat       SYS_futimesat
 #define KLEE_SYS_setxattr        SYS_setxattr
 #define KLEE_SYS_lsetxattr       SYS_lsetxattr
+#define KLEE_SYS_fsetxattr       SYS_fsetxattr
 #define KLEE_SYS_getxattr        SYS_getxattr
 #define KLEE_SYS_lgetxattr       SYS_lgetxattr
 #define KLEE_SYS_listxattr       SYS_listxattr
 #define KLEE_SYS_llistxattr      SYS_llistxattr
 #define KLEE_SYS_removexattr     SYS_removexattr
 #define KLEE_SYS_lremovexattr    SYS_lremovexattr
+#define KLEE_SYS_fremovexattr    SYS_fremovexattr
 #define KLEE_SYS_statfs          SYS_statfs
 #define KLEE_SYS_fanotify_mark   SYS_fanotify_mark
 #ifdef SYS_fchmodat2

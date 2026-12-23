@@ -75,8 +75,10 @@ void klee_dispatch_init(void)
     register_handler(KLEE_SYS_symlink,   "symlink",   klee_enter_symlink, NULL);
     register_handler(KLEE_SYS_symlinkat, "symlinkat", klee_enter_symlinkat, NULL);
     register_handler(KLEE_SYS_chmod,     "chmod",     klee_enter_chmod, NULL);
+    register_handler(KLEE_SYS_fchmod,    "fchmod",    klee_enter_fd_setattr, NULL);
     register_handler(KLEE_SYS_fchmodat,  "fchmodat",  klee_enter_fchmodat, NULL);
     register_handler(KLEE_SYS_chown,     "chown",     klee_enter_chown, NULL);
+    register_handler(KLEE_SYS_fchown,    "fchown",    klee_enter_fd_setattr, NULL);
     register_handler(KLEE_SYS_lchown,    "lchown",    klee_enter_lchown, NULL);
     register_handler(KLEE_SYS_fchownat,  "fchownat",  klee_enter_fchownat, NULL);
     register_handler(KLEE_SYS_truncate,  "truncate",  klee_enter_truncate, NULL);
@@ -169,8 +171,10 @@ void klee_dispatch_init(void)
     register_handler(KLEE_SYS_futimesat, "futimesat", klee_enter_futimesat, NULL);
     register_handler(KLEE_SYS_setxattr,  "setxattr",  klee_enter_xattr_write, NULL);
     register_handler(KLEE_SYS_lsetxattr, "lsetxattr", klee_enter_lxattr_write, NULL);
+    register_handler(KLEE_SYS_fsetxattr, "fsetxattr", klee_enter_fd_setattr, NULL);
     register_handler(KLEE_SYS_removexattr, "removexattr", klee_enter_xattr_write, NULL);
     register_handler(KLEE_SYS_lremovexattr, "lremovexattr", klee_enter_lxattr_write, NULL);
+    register_handler(KLEE_SYS_fremovexattr, "fremovexattr", klee_enter_fd_setattr, NULL);
     register_handler(KLEE_SYS_getxattr,  "getxattr",  klee_enter_xattr_read, NULL);
     register_handler(KLEE_SYS_lgetxattr, "lgetxattr", klee_enter_lxattr_read, NULL);
     register_handler(KLEE_SYS_listxattr, "listxattr", klee_enter_xattr_read, NULL);

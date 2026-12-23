@@ -270,11 +270,14 @@ static int parse_flatpak_spawn_argv(int argc, char **argv,
         const char *arg = argv[i];
 
         if (strncmp(arg, "--env=", 6) == 0) {
-            fps_add_env(opts, arg + 6);  /* "KEY=VALUE" */
+            if (fps_add_env(opts, arg + 6) < 0)
+                return -ENOMEM;
         } else if (strncmp(arg, "--sandbox-expose-path-ro=", 25) == 0) {
-            fps_add_expose(opts, arg + 25);
+            if (arg[25] && fps_add_expose(opts, arg + 25) < 0)
+                return -ENOMEM;
         } else if (strncmp(arg, "--sandbox-expose-path=", 22) == 0) {
-            fps_add_expose(opts, arg + 22);
+            /* The child already inherits the caller's view of this path. */
+            continue;
         } else if (strcmp(arg, "--no-network") == 0 ||
                    strcmp(arg, "--watch-bus") == 0 ||
                    strcmp(arg, "--sandbox") == 0 ||
@@ -414,8 +417,8 @@ int klee_zypak_handle_flatpak_spawn(KleeProcess *proc, KleeInterceptor *ic,
     /* 2. Parse flatpak-spawn options */
     rc = parse_flatpak_spawn_argv(raw_argc, raw_argv, &opts);
     if (rc < 0) {
-        KLEE_WARN("zypak: failed to parse flatpak-spawn args: no target command");
-        ret = -EINVAL;
+        KLEE_WARN("zypak: failed to parse flatpak-spawn args: %s", strerror(-rc));
+        ret = rc;
         goto out;
     }
 
@@ -476,18 +479,29 @@ int klee_zypak_handle_flatpak_spawn(KleeProcess *proc, KleeInterceptor *ic,
         }
     }
 
-    /* 4. Apply --sandbox-expose-path[-ro]=PATH to mount table */
+    /* 4. Preserve the guest's existing sources. Apply read-only requests
+     * only in the mount view staged for the new image. */
     if (opts.expose_count > 0 && proc->sandbox && proc->sandbox->mount_table) {
+        ret = klee_process_begin_mount_exec(proc);
+        if (ret < 0)
+            goto out;
+        KleeMountTable *mt = proc->sandbox->mount_table;
+        KleeResolveCtx ctx = {
+            .mount_table = mt,
+            .fd_table = proc->fd_table,
+            .tracee_pid = proc->real_pid,
+            .tracee_tgid = proc->real_tgid,
+            .vcwd = proc->vcwd,
+            .vroot = klee_mount_table_get_root(mt),
+        };
         for (int i = 0; i < opts.expose_count; i++) {
-            const char *path = opts.expose_paths[i];
-            struct stat st;
-            if (stat(path, &st) == 0) {
-                klee_mount_table_add(proc->sandbox->mount_table,
-                                     MOUNT_BIND_RO, path, path,
-                                     true, 0755);
-                KLEE_DEBUG("zypak: exposed path: %s", path);
-            } else {
-                KLEE_DEBUG("zypak: expose path not found: %s", path);
+            char guest[PATH_MAX];
+            rc = klee_path_resolve(&ctx, opts.expose_paths[i], guest, AT_FDCWD);
+            if (rc == 0)
+                rc = klee_mount_table_readonly_subtree(mt, guest);
+            if (rc < 0 && rc != -ENOENT) {
+                ret = rc;
+                goto out;
             }
         }
     }
@@ -517,6 +531,7 @@ int klee_zypak_handle_flatpak_spawn(KleeProcess *proc, KleeInterceptor *ic,
                     .mount_table = proc->sandbox->mount_table,
                     .fd_table = proc->fd_table,
                     .tracee_pid = proc->real_pid,
+                    .tracee_tgid = proc->real_tgid,
                     .vcwd = proc->vcwd,
                     .vroot = klee_mount_table_get_root(
                                  proc->sandbox->mount_table),
@@ -560,6 +575,7 @@ int klee_zypak_handle_flatpak_spawn(KleeProcess *proc, KleeInterceptor *ic,
                 .mount_table = proc->sandbox->mount_table,
                 .fd_table = proc->fd_table,
                 .tracee_pid = proc->real_pid,
+                .tracee_tgid = proc->real_tgid,
                 .vcwd = proc->vcwd,
                 .vroot = klee_mount_table_get_root(
                              proc->sandbox->mount_table),
@@ -605,6 +621,8 @@ int klee_zypak_handle_flatpak_spawn(KleeProcess *proc, KleeInterceptor *ic,
     snprintf(proc->translated_path, PATH_MAX, "%s", target_host);
 
 out:
+    if (ret < 0)
+        klee_process_finish_mount_exec(proc, false);
     fps_opts_destroy(&opts);
     klee_abi_free_strv(new_envp, new_envc);
     klee_abi_free_strv(raw_argv, raw_argc);

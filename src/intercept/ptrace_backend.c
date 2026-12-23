@@ -9,6 +9,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
 #include <unistd.h>
 #include <signal.h>
 #include <sys/ptrace.h>
@@ -105,11 +107,35 @@ static int ptrace_read_mem(KleeInterceptor *self, pid_t pid,
     return 0;
 }
 
-/* Write memory using process_vm_writev (fast path) or PTRACE_POKEDATA (fallback) */
+/* A PEEKDATA/POKEDATA pair around a short output can roll back a store
+ * by another thread to an adjacent variable. Write exactly the requested bytes
+ * or report the error if procfs is unavailable. */
+static int write_short_output(pid_t pid, const void *remote,
+                              const void *local, size_t len)
+{
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/mem", pid);
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -errno;
+
+    ssize_t n;
+    do {
+        n = pwrite(fd, local, len, (off_t)(uintptr_t)remote);
+    } while (n < 0 && errno == EINTR);
+    int err = errno;
+    close(fd);
+    if (n < 0)
+        return -err;
+    return (size_t)n == len ? 0 : -EFAULT;
+}
+
 static int ptrace_write_mem(KleeInterceptor *self, pid_t pid,
                             const void *remote, const void *local, size_t len)
 {
     (void)self;
+    if (!len)
+        return 0;
 
 #ifdef HAVE_PROCESS_VM
     struct iovec local_iov = { (void *)local, len };
@@ -121,28 +147,20 @@ static int ptrace_write_mem(KleeInterceptor *self, pid_t pid,
         return -EFAULT;
 #endif
 
-    size_t off = 0;
-    const unsigned char *src = local;
-    while (off < len) {
-        uintptr_t addr = (uintptr_t)remote + off;
-        size_t start = addr % sizeof(long);
-        void *word_addr = (void *)(addr - start);
-        long word = 0;
-        size_t chunk = len - off;
-        if (chunk > sizeof(long) - start)
-            chunk = sizeof(long) - start;
-        if (chunk < sizeof(long)) {
-            /* Partial word: read-modify-write */
-            errno = 0;
-            word = ptrace(PTRACE_PEEKDATA, pid, word_addr, NULL);
-            if (errno != 0)
-                return -errno;
-        }
-        memcpy((unsigned char *)&word + start, src + off, chunk);
+    if (len < sizeof(long))
+        return write_short_output(pid, remote, local, len);
 
-        if (ptrace(PTRACE_POKEDATA, pid, word_addr, (void *)word) < 0)
+    /* x86 allows unaligned POKEDATA. Overlap the final word with the
+     * preceding one to keep every byte inside the requested output. */
+    const unsigned char *src = local;
+    for (size_t off = 0; off < len; off += sizeof(long)) {
+        if (len - off < sizeof(long))
+            off = len - sizeof(long);
+        void *addr = (void *)((uintptr_t)remote + off);
+        long word;
+        memcpy(&word, src + off, sizeof(word));
+        if (ptrace(PTRACE_POKEDATA, pid, addr, (void *)word) < 0)
             return -errno;
-        off += chunk;
     }
     return 0;
 }

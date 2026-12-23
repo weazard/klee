@@ -33,7 +33,7 @@ int klee_zypak_auto_expose(KleeMountTable *mt);
 bool klee_zypak_is_flatpak_spawn(const char *exe_path);
 
 /* Intercept a flatpak-spawn execve: parse its options, apply --env=
- * and --sandbox-expose-path-ro= to the sandbox, then rewrite the
+ * and --sandbox-expose-path-ro= to the child, then rewrite the
  * execve to run the target command directly inside KLEE's tree. */
 int klee_zypak_handle_flatpak_spawn(KleeProcess *proc, KleeInterceptor *ic,
                                      KleeEvent *ev);

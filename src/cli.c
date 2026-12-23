@@ -104,15 +104,15 @@ static int add_lock_file(KleeConfig *cfg, const char *path)
     return 0;
 }
 
-static int add_seccomp_fd(KleeConfig *cfg, int fd)
+static int add_compat_fd(KleeConfig *cfg, int fd)
 {
-    int n = cfg->add_seccomp_fd_count + 1;
-    int *fds = realloc(cfg->add_seccomp_fds, n * sizeof(int));
+    int n = cfg->compat_fd_count + 1;
+    int *fds = realloc(cfg->compat_fds, n * sizeof(int));
     if (!fds)
         return -ENOMEM;
     fds[n - 1] = fd;
-    cfg->add_seccomp_fds = fds;
-    cfg->add_seccomp_fd_count = n;
+    cfg->compat_fds = fds;
+    cfg->compat_fd_count = n;
     return 0;
 }
 
@@ -577,36 +577,16 @@ static int klee_cli_parse_recurse(KleeConfig *cfg, int argc, char **argv,
             if ((rc = parse_int(argv[i+1], &cfg->json_status_fd)) < 0) return rc;
             i += 2;
         }
-        else if (strcmp(arg, "--seccomp") == 0) {
-            if ((rc = need_args(i, argc, 1, arg)) < 0) return rc;
-            if ((rc = parse_int(argv[i+1], &cfg->seccomp_fd)) < 0) return rc;
-            i += 2;
-        }
-        else if (strcmp(arg, "--add-seccomp-fd") == 0) {
+        /* Compatibility-only inputs. Retain every occurrence for cleanup. */
+        else if (strcmp(arg, "--seccomp") == 0 || strcmp(arg, "--add-seccomp-fd") == 0 ||
+                 strcmp(arg, "--userns") == 0 || strcmp(arg, "--userns-fd") == 0 ||
+                 strcmp(arg, "--userns2") == 0 || strcmp(arg, "--userns2-fd") == 0 ||
+                 strcmp(arg, "--pidns") == 0 || strcmp(arg, "--pidns-fd") == 0 ||
+                 strcmp(arg, "--userns-block-fd") == 0) {
             if ((rc = need_args(i, argc, 1, arg)) < 0) return rc;
             int fd;
             if ((rc = parse_int(argv[i+1], &fd)) < 0) return rc;
-            if ((rc = add_seccomp_fd(cfg, fd)) < 0) return rc;
-            i += 2;
-        }
-        else if (strcmp(arg, "--userns") == 0 || strcmp(arg, "--userns-fd") == 0) {
-            if ((rc = need_args(i, argc, 1, arg)) < 0) return rc;
-            if ((rc = parse_int(argv[i+1], &cfg->userns_fd)) < 0) return rc;
-            i += 2;
-        }
-        else if (strcmp(arg, "--userns2") == 0 || strcmp(arg, "--userns2-fd") == 0) {
-            if ((rc = need_args(i, argc, 1, arg)) < 0) return rc;
-            if ((rc = parse_int(argv[i+1], &cfg->userns2_fd)) < 0) return rc;
-            i += 2;
-        }
-        else if (strcmp(arg, "--pidns") == 0 || strcmp(arg, "--pidns-fd") == 0) {
-            if ((rc = need_args(i, argc, 1, arg)) < 0) return rc;
-            if ((rc = parse_int(argv[i+1], &cfg->pidns_fd)) < 0) return rc;
-            i += 2;
-        }
-        else if (strcmp(arg, "--userns-block-fd") == 0) {
-            if ((rc = need_args(i, argc, 1, arg)) < 0) return rc;
-            if ((rc = parse_int(argv[i+1], &cfg->userns_block_fd)) < 0) return rc;
+            if ((rc = add_compat_fd(cfg, fd)) < 0) return rc;
             i += 2;
         }
         /* ==================== Process flags ==================== */
@@ -728,7 +708,7 @@ void klee_cli_usage(const char *progname)
     fprintf(stderr,
         "Usage: %s [OPTIONS...] [--] COMMAND [ARGS...]\n"
         "\n"
-        "Klee: Userspace bwrap-compatible translation layer\n"
+        "Klee translates bwrap commands for trusted workflows. It provides no security boundary.\n"
         "\n"
         "Mount options:\n"
         "  --bind SRC DEST           Bind mount SRC to DEST\n"
@@ -739,7 +719,7 @@ void klee_cli_usage(const char *progname)
         "  --dev-bind-try SRC DEST   Device bind mount (ignore failure)\n"
         "  --bind-fd FD DEST         Bind mount open directory FD to DEST\n"
         "  --ro-bind-fd FD DEST      Read-only bind mount open directory FD\n"
-        "  --tmpfs DEST              Mount tmpfs at DEST\n"
+        "  --tmpfs DEST              Create private temporary storage at DEST\n"
         "  --proc DEST               Mount proc at DEST\n"
         "  --dev DEST                Mount dev at DEST\n"
         "  --mqueue DEST             Mount mqueue at DEST\n"
@@ -755,16 +735,16 @@ void klee_cli_usage(const char *progname)
         "  --tmp-overlay DEST        Temporary overlay mount\n"
         "  --ro-overlay DEST         Read-only overlay mount\n"
         "  --perms OCTAL             Set permissions for next operation\n"
-        "  --size BYTES              Set size for next tmpfs\n"
+        "  --size BYTES              Accepted for compatibility only (no quota)\n"
         "\n"
         "Namespace options:\n"
-        "  --unshare-user            Create user namespace\n"
-        "  --unshare-pid             Create PID namespace\n"
-        "  --unshare-ipc             Create IPC namespace\n"
-        "  --unshare-uts             Create UTS namespace\n"
-        "  --unshare-net             Create network namespace\n"
-        "  --unshare-cgroup          Create cgroup namespace\n"
-        "  --unshare-all             Create all namespaces\n"
+        "  --unshare-user            Simulate user IDs\n"
+        "  --unshare-pid             Simulate process IDs\n"
+        "  --unshare-ipc             Translate SysV IPC keys\n"
+        "  --unshare-uts             Simulate hostname\n"
+        "  --unshare-net             Request slirp4netns connectivity\n"
+        "  --unshare-cgroup          Accepted for compatibility only\n"
+        "  --unshare-all             Enable all namespace simulations\n"
         "  --share-net               Undo --unshare-net\n"
         "  --uid UID                 Set virtual UID\n"
         "  --gid GID                 Set virtual GID\n"
@@ -777,32 +757,34 @@ void klee_cli_usage(const char *progname)
         "  --clearenv                Clear all environment variables\n"
         "  --new-session             Create new terminal session\n"
         "  --die-with-parent         Kill sandbox on parent death\n"
-        "  --as-pid-1               Run as PID 1 in sandbox\n"
+        "  --as-pid-1               Accepted for compatibility only\n"
         "\n"
         "FD options:\n"
         "  --lock-file PATH          Lock file path\n"
         "  --sync-fd FD              Synchronization FD\n"
-        "  --block-fd FD             Block until FD is closed\n"
-        "  --userns-block-fd FD      Block until user namespace is ready\n"
+        "  --block-fd FD             Wait for data or EOF\n"
+        "  --userns-block-fd FD      Accepted without waiting\n"
         "  --info-fd FD              Write sandbox info to FD\n"
         "  --json-status-fd FD       Write JSON status to FD\n"
-        "  --seccomp FD              Apply seccomp filter from FD\n"
-        "  --add-seccomp-fd FD       Add additional seccomp filter\n"
-        "  --userns FD               Use this user namespace\n"
-        "  --userns2 FD              Switch to user namespace after setup\n"
-        "  --pidns FD                Use this PID namespace\n"
+        "  --seccomp FD              Accepted without installing the filter\n"
+        "  --add-seccomp-fd FD       Accepted without installing the filter\n"
+        "  --userns FD               Accepted without joining a namespace\n"
+        "  --userns2 FD              Accepted without joining a namespace\n"
+        "  --pidns FD                Accepted without joining a namespace\n"
         "\n"
-        "Capability options:\n"
-        "  --cap-add CAP             Add capability\n"
-        "  --cap-drop CAP            Drop capability\n"
+        "Compatibility options (accepted without enforcement):\n"
+        "  --cap-add CAP             Keep inherited capabilities\n"
+        "  --cap-drop CAP            Keep inherited capabilities\n"
+        "  --disable-userns          No restriction on namespace creation\n"
+        "  --assert-userns-disabled  No assertion is checked\n"
         "\n"
         "Misc options:\n"
-        "  --not-a-security-boundary Do not fail hard when sandbox setup steps fail\n"
+        "  --not-a-security-boundary Continue after mount population errors\n"
         "  --args FD                 Parse NUL-separated args from FD\n"
         "  --argv0 VALUE             Set argv[0] for child command\n"
-        "  --level-prefix            Prepend message level to output\n"
-        "  --exec-label LABEL        Set SELinux exec label\n"
-        "  --file-label LABEL        Set SELinux file label\n"
+        "  --level-prefix            Accepted for compatibility only\n"
+        "  --exec-label LABEL        Accepted without setting a label\n"
+        "  --file-label LABEL        Accepted without setting a label\n"
         "\n",
         progname);
 }

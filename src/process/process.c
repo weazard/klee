@@ -3,6 +3,7 @@
  * Per-process state management implementation
  */
 #include "process/process.h"
+#include "process/scratch.h"
 #include "fs/mount_table.h"
 #include "ns/ipc_ns.h"
 #include "ns/user_ns.h"
@@ -12,6 +13,7 @@
 #include <string.h>
 #include <sched.h>
 #include <limits.h>
+#include <errno.h>
 
 KleeProcessTable *klee_proctable_create(void)
 {
@@ -30,6 +32,7 @@ KleeProcessTable *klee_proctable_create(void)
 
 static void free_process(KleeProcess *proc)
 {
+    klee_scratch_release(proc);
     klee_sandbox_unref(proc->sandbox);
     klee_sandbox_unref(proc->exec_previous_sandbox);
     klee_id_state_destroy(proc->id_state);
@@ -215,6 +218,12 @@ KleeProcess *klee_process_fork(KleeProcessTable *pt, KleeProcess *parent,
         return NULL;
     }
 
+    if (klee_scratch_fork(child, parent, clone_flags) < 0) {
+        klee_fd_table_destroy(fd_table);
+        klee_process_remove(pt, child_real_pid);
+        return NULL;
+    }
+
     /* Copy state from parent */
     if (clone_flags & CLONE_THREAD)
         child->real_tgid = parent->real_tgid;
@@ -266,6 +275,30 @@ void klee_process_unshare(KleeProcess *proc, unsigned long flags)
     }
 }
 
+int klee_process_begin_mount_exec(KleeProcess *proc)
+{
+    /* A nested bwrap can itself launch flatpak-spawn in this exec. */
+    if (proc->exec_previous_sandbox)
+        return 0;
+
+    KleeSandbox *parent = proc->sandbox;
+    KleeSandbox *child = klee_sandbox_create();
+    if (!child)
+        return -ENOMEM;
+    *child = *parent;
+    child->ref_count = 1;
+    child->mount_table = klee_mount_table_clone(parent->mount_table);
+    child->owns_mount_table = true;
+    child->hostname = parent->hostname ? strdup(parent->hostname) : NULL;
+    if (!child->mount_table || (parent->hostname && !child->hostname)) {
+        klee_sandbox_unref(child);
+        return -ENOMEM;
+    }
+    proc->exec_previous_sandbox = parent;
+    proc->sandbox = child;
+    return 0;
+}
+
 void klee_process_finish_mount_exec(KleeProcess *proc, bool success)
 {
     if (!proc->exec_previous_sandbox)
@@ -281,6 +314,7 @@ void klee_process_finish_mount_exec(KleeProcess *proc, bool success)
 
 void klee_process_exec(KleeProcess *proc, const char *new_exe)
 {
+    klee_scratch_release(proc);
     klee_process_finish_mount_exec(proc, true);
     snprintf(proc->vexe, PATH_MAX, "%s", new_exe);
     proc->skip_uid_virt = proc->next_skip_uid_virt;

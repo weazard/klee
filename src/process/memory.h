@@ -40,7 +40,7 @@ static inline int klee_write_mem(KleeInterceptor *ic, pid_t pid,
 int klee_read_path(KleeInterceptor *ic, pid_t pid,
                    char *buf, size_t buf_size, const void *remote_addr);
 
-/* Stage arguments below the tracee's red zone within its stack mapping. */
+/* Stage arguments in the tracee's reserved scratch mapping. */
 int klee_scratch_write(struct klee_process *proc, KleeInterceptor *ic,
                         const void *data, size_t len, uint64_t *addr);
 int klee_scratch_string(struct klee_process *proc, KleeInterceptor *ic,

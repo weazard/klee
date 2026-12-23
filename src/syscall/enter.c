@@ -5,7 +5,6 @@
 #include "syscall/enter.h"
 #include "syscall/sysnum.h"
 #include "syscall/sysnum32.h"
-#include "syscall/sysnum32.h"
 #include "syscall/abi.h"
 #include "syscall/exec_shim.h"
 #include "process/memory.h"
@@ -51,6 +50,8 @@ static int translate_path_arg_ex(KleeProcess *proc, KleeInterceptor *ic,
                                  KleeEvent *ev, int arg_idx, int dirfd_idx,
                                  bool nofollow, KleeOvAccess access);
 static pid_t resolve_target_pid(KleeProcess *proc, pid_t pid);
+static int enter_path_at(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev,
+                         int path_idx, int dirfd_idx, bool nofollow, bool write);
 
 static int translate_path_arg(KleeProcess *proc, KleeInterceptor *ic,
                                KleeEvent *ev, int arg_idx, int dirfd_idx)
@@ -93,6 +94,98 @@ static int stage_path_arg(KleeProcess *proc, KleeInterceptor *ic, int arg_idx)
     return klee_regs_push(ic, proc);
 }
 
+static KleeResolveCtx path_context(const KleeProcess *proc)
+{
+    const KleeMountTable *table = proc->sandbox ? proc->sandbox->mount_table : NULL;
+    return (KleeResolveCtx) {
+        .mount_table = table,
+        .fd_table = proc->fd_table,
+        .tracee_pid = proc->real_pid,
+        .tracee_tgid = proc->real_tgid,
+        .proc_init_pid = proc->sandbox ? klee_pid_map_get_init(proc->sandbox->pid_map) : 0,
+        .vcwd = proc->vcwd,
+        .vroot = klee_mount_table_get_root(table),
+    };
+}
+
+/* A descriptor remains attached to the original inode after copy-up.
+ * A metadata syscall on it cannot be redirected to a new upper inode.
+ * Refuse such changes instead of modifying the lower file. */
+static bool fd_on_lower(KleeProcess *proc, int fd, const char *guest)
+{
+    uint64_t mount_id;
+    bool upper;
+    klee_fd_table_get_overlay(proc->fd_table, fd, &mount_id, &upper);
+    if (mount_id)
+        return !upper;
+    /* Inherited and received descriptors don't carry layer information. */
+    return klee_mount_table_overlay_at(proc->sandbox->mount_table, guest) != NULL;
+}
+
+/* Keep a bare /proc/.../fd/N in the syscall so renamed and unlinked
+ * descriptors retain their identity. Use the original guest name for
+ * mount checks and tracking any new descriptor opened through it. */
+static int follow_proc_fd(KleeProcess *proc, const KleeResolveCtx *ctx,
+                          KleeOvAccess access)
+{
+    int fd = klee_path_proc_fd(proc->translated_path, proc->real_pid, proc->real_tgid);
+    if (fd < 0)
+        return 0;
+    /* /dev/fd and relative names can introduce /proc/self after the
+     * initial rewrite. The supervisor's stat must use the tracee's fd. */
+    snprintf(proc->translated_path, PATH_MAX, "/proc/%d/fd/%d", proc->real_pid, fd);
+    char guest[PATH_MAX];
+    if (klee_path_fd(ctx, fd, guest) < 0)
+        return 0;
+    if ((access == KLEE_OV_SETATTR || access == KLEE_OV_WRITE ||
+         access == KLEE_OV_WRITE_CREATE) && fd_on_lower(proc, fd, guest)) {
+        /* Reopening a named pipe for I/O doesn't modify its inode. */
+        struct stat st;
+        if (access == KLEE_OV_SETATTR || stat(proc->translated_path, &st) < 0 ||
+            S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))
+            return -EROFS;
+    }
+    strcpy(proc->resolved_guest, guest);
+    return 0;
+}
+
+/* The resolver expands self, thread-self and virtual PID 1 for every
+ * spelling of a path. Only substitute the exact stat and status entries,
+ * never a similarly named file reached through a directory descriptor. */
+static int translate_proc_entry(KleeProcess *proc, bool synthesize)
+{
+    const char *path = proc->resolved_guest;
+    KleePidMap *map = proc->sandbox->pid_map;
+    if (!map || strncmp(path, "/proc/", 6) || path[6] < '1' || path[6] > '9')
+        return 0;
+    char *tail;
+    long pid = strtol(path + 6, &tail, 10);
+    if (*tail && *tail != '/')
+        return 0;
+    if (pid > INT_MAX || resolve_target_pid(proc, (pid_t)pid) <= 0)
+        return -ENOENT;
+    if (!synthesize)
+        return 0;
+    if (!strncmp(tail, "/task/", 6) && tail[6] >= '1' && tail[6] <= '9') {
+        long tid = strtol(tail + 6, &tail, 10);
+        KleeProcess *task = tid <= INT_MAX ? klee_process_find(proc->table, (pid_t)tid) : NULL;
+        if (!task || task->real_tgid != pid)
+            return 0;
+        pid = tid;
+    }
+    char synthetic[PATH_MAX];
+    int rc;
+    if (!strcmp(tail, "/stat"))
+        rc = klee_proc_synth_stat((pid_t)pid, map, synthetic, sizeof(synthetic));
+    else if (!strcmp(tail, "/status"))
+        rc = klee_proc_synth_status((pid_t)pid, map, synthetic, sizeof(synthetic));
+    else
+        return 0;
+    if (rc == 0)
+        strcpy(proc->translated_path, synthetic);
+    return 0;
+}
+
 static int translate_path_arg_ex(KleeProcess *proc, KleeInterceptor *ic,
                                   KleeEvent *ev, int arg_idx, int dirfd_idx,
                                   bool nofollow, KleeOvAccess access)
@@ -115,100 +208,13 @@ static int translate_path_arg_ex(KleeProcess *proc, KleeInterceptor *ic,
     if (rc == 0)
         return access == KLEE_OV_LOOKUP ? -ENOENT : 0;
 
-    /* Rewrite /proc/self and /proc/thread-self to use the tracee's real PID.
-     * The kernel's /proc/self is a magic symlink to the CURRENT process's PID.
-     * Since klee (not the tracee) performs path resolution, /proc/self would
-     * resolve to klee's own PID, giving the tracee access to klee's /proc
-     * entries instead of its own.  Always rewrite to /proc/<real_pid> so
-     * the host kernel targets the correct process. */
-    bool proc_self_rewritten = false;
-    pid_t proc_rewrite_real_pid = 0;
-    if (proc->sandbox) {
-        pid_t target_pid = proc->real_tgid;
-        if (strncmp(proc->saved_path, "/proc/self/", 11) == 0) {
-            char rewritten[PATH_MAX];
-            int n = snprintf(rewritten, sizeof(rewritten), "/proc/%d/%s",
-                             target_pid, proc->saved_path + 11);
-            if (n < 0 || (size_t)n >= sizeof(rewritten))
-                return -ENAMETOOLONG;
-            memcpy(proc->saved_path, rewritten, (size_t)n + 1);
-            proc_self_rewritten = true;
-            proc_rewrite_real_pid = target_pid;
-        } else if (strcmp(proc->saved_path, "/proc/self") == 0) {
-            snprintf(proc->saved_path, PATH_MAX, "/proc/%d", target_pid);
-            proc_self_rewritten = true;
-            proc_rewrite_real_pid = target_pid;
-        } else if (strncmp(proc->saved_path, "/proc/thread-self/", 18) == 0) {
-            char rewritten[PATH_MAX];
-            int n = snprintf(rewritten, sizeof(rewritten), "/proc/%d/task/%d/%s",
-                             target_pid, ev->pid, proc->saved_path + 18);
-            if (n < 0 || (size_t)n >= sizeof(rewritten))
-                return -ENAMETOOLONG;
-            memcpy(proc->saved_path, rewritten, (size_t)n + 1);
-            proc_self_rewritten = true;
-            proc_rewrite_real_pid = ev->pid;
-        } else if (strcmp(proc->saved_path, "/proc/thread-self") == 0) {
-            snprintf(proc->saved_path, PATH_MAX, "/proc/%d/task/%d",
-                     target_pid, ev->pid);
-            proc_self_rewritten = true;
-            proc_rewrite_real_pid = ev->pid;
-        }
-    }
-
-    /* Rewrite /proc/<vpid>/... to /proc/<real_pid>/... when the tracee
-     * uses its virtual PID to access /proc entries.  This is necessary
-     * when /proc is passthrough (no FUSE overlay) but getpid() returns
-     * virtual PIDs — programs like `ps` use getpid() to construct
-     * /proc/<pid>/... paths that don't exist on the host. */
-    bool vpid_rewritten = false;
-    if (!proc_self_rewritten && proc->sandbox &&
-        proc->sandbox->unshare_pid && proc->sandbox->pid_map &&
-        strncmp(proc->saved_path, "/proc/", 6) == 0) {
-        const char *p = proc->saved_path + 6;
-        if (*p >= '1' && *p <= '9') {
-            char *q;
-            unsigned long parsed = strtoul(p, &q, 10);
-            if (*q == '/' || *q == '\0') {
-                if (parsed > INT_MAX)
-                    return -ENOENT;
-                pid_t vpid_val = (pid_t)parsed;
-                pid_t real_pid = klee_pid_map_v2r(proc->sandbox->pid_map,
-                                                   vpid_val);
-                if (real_pid > 0 && real_pid != vpid_val) {
-                    char rewritten[PATH_MAX];
-                    int n = snprintf(rewritten, sizeof(rewritten), "/proc/%d%s",
-                                     real_pid, q);
-                    if (n < 0 || (size_t)n >= sizeof(rewritten))
-                        return -ENAMETOOLONG;
-                    memcpy(proc->saved_path, rewritten, (size_t)n + 1);
-                    vpid_rewritten = true;
-                    proc_rewrite_real_pid = real_pid;
-                } else if (real_pid <= 0 &&
-                           resolve_target_pid(proc, vpid_val) <= 0) {
-                    /* A host process: in a real PID namespace this
-                     * /proc entry does not exist. */
-                    KLEE_TRACE("/proc/%d: not in namespace -> ENOENT",
-                               vpid_val);
-                    return -ENOENT;
-                }
-            }
-        }
-    }
-
     /* Get dirfd for *at() variants */
     int dirfd = AT_FDCWD;
     if (dirfd_idx >= 0)
         dirfd = (int)ev->args[dirfd_idx];
 
     /* Build resolve context */
-    KleeResolveCtx ctx = {
-        .mount_table = proc->sandbox ? proc->sandbox->mount_table : NULL,
-        .fd_table = proc->fd_table,
-        .tracee_pid = proc->real_pid,
-        .vcwd = proc->vcwd,
-        .vroot = proc->sandbox ? klee_mount_table_get_root(proc->sandbox->mount_table) : "/",
-        .flags = 0,
-    };
+    KleeResolveCtx ctx = path_context(proc);
 
     if (!ctx.mount_table)
         return 0;
@@ -246,29 +252,13 @@ static int translate_path_arg_ex(KleeProcess *proc, KleeInterceptor *ic,
     if (access == KLEE_OV_LOOKUP &&
         klee_mount_table_overlay_at(ctx.mount_table, proc->resolved_guest))
         return 0;
-
-    /* Generate synthetic /proc/<pid>/stat and /proc/<pid>/status files
-     * with virtual PIDs.  The kernel's real /proc files contain host PIDs
-     * which would cause libproc2 (ps, top, etc.) to fail PID lookups. */
-    if ((proc_self_rewritten || vpid_rewritten) &&
-        proc_rewrite_real_pid > 0 &&
-        proc->sandbox && proc->sandbox->pid_map) {
-        const char *base = strrchr(proc->translated_path, '/');
-        if (base) {
-            base++;
-            char synth_path[PATH_MAX];
-            int src = -1;
-            if (strcmp(base, "stat") == 0)
-                src = klee_proc_synth_stat(proc_rewrite_real_pid,
-                                            proc->sandbox->pid_map,
-                                            synth_path, sizeof(synth_path));
-            else if (strcmp(base, "status") == 0)
-                src = klee_proc_synth_status(proc_rewrite_real_pid,
-                                              proc->sandbox->pid_map,
-                                              synth_path, sizeof(synth_path));
-            if (src == 0)
-                snprintf(proc->translated_path, PATH_MAX, "%s", synth_path);
-        }
+    rc = translate_proc_entry(proc, true);
+    if (rc < 0)
+        return rc;
+    if (!nofollow && access != KLEE_OV_LOOKUP) {
+        rc = follow_proc_fd(proc, &ctx, access);
+        if (rc < 0)
+            return rc;
     }
 
     if (trailing_slash) {
@@ -279,11 +269,7 @@ static int translate_path_arg_ex(KleeProcess *proc, KleeInterceptor *ic,
             strcpy(proc->translated_path + len, "/");
     }
 
-    /* If /proc/self or /proc/<vpid> was rewritten, always force the write
-     * even if the mount table didn't change the path further — the tracee's
-     * memory still has the original path which the kernel can't resolve. */
-    if (strcmp(proc->saved_path, proc->translated_path) == 0 &&
-        !proc_self_rewritten && !vpid_rewritten)
+    if (strcmp(proc->saved_path, proc->translated_path) == 0)
         return 0;
 
     rc = stage_path_arg(proc, ic, arg_idx);
@@ -302,10 +288,25 @@ static int check_readonly(KleeProcess *proc, int syscall_nr)
     if (!proc->sandbox || !proc->sandbox->mount_table)
         return 0;
 
-    if (klee_readonly_check_path(proc->sandbox->mount_table,
-                                  proc->resolved_guest, syscall_nr))
-        return -EROFS;
-    return 0;
+    if (!klee_readonly_check_path(proc->sandbox->mount_table,
+                                   proc->resolved_guest, syscall_nr))
+        return 0;
+
+    /* For exclusive creation Linux checks for an existing name first.
+     * In particular, a launcher can safely try mkdir on an existing
+     * read-only directory and continue on EEXIST. */
+    switch (syscall_nr) {
+    case KLEE_SYS_mkdir: case KLEE_SYS_mkdirat:
+    case KLEE_SYS_mknod: case KLEE_SYS_mknodat:
+    case KLEE_SYS_symlink: case KLEE_SYS_symlinkat:
+    case KLEE_SYS_link: case KLEE_SYS_linkat: {
+        struct stat st;
+        if (lstat(proc->translated_path, &st) == 0)
+            return -EEXIST;
+        break;
+    }
+    }
+    return -EROFS;
 }
 
 static int check_readonly_open(KleeProcess *proc, int flags)
@@ -392,15 +393,9 @@ int klee_enter_openat2(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev)
     if ((how.resolve & ~known) || (in_root && beneath))
         return -EINVAL;
 
-    KleeResolveCtx ctx = {
-        .mount_table = proc->sandbox ? proc->sandbox->mount_table : NULL,
-        .fd_table = proc->fd_table,
-        .tracee_pid = proc->real_pid,
-        .vcwd = proc->vcwd,
-    };
+    KleeResolveCtx ctx = path_context(proc);
     if (!ctx.mount_table)
         return 0;
-    ctx.vroot = klee_mount_table_get_root(ctx.mount_table);
 
     const void *path = (const void *)(uintptr_t)ev->args[1];
     if (!path)
@@ -447,6 +442,15 @@ int klee_enter_openat2(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev)
     else
         rc = klee_mount_table_translate_access(ctx.mount_table, proc->resolved_guest,
                                                 proc->translated_path, PATH_MAX, open_access(flags));
+    if (rc < 0)
+        return rc;
+    if (!nofollow) {
+        rc = follow_proc_fd(proc, &ctx, open_access(flags));
+        if (rc < 0)
+            return rc;
+    }
+    /* Synthetic files use a procfd outside the requested directory. */
+    rc = translate_proc_entry(proc, false);
     if (rc < 0)
         return rc;
     rc = check_readonly_open(proc, flags);
@@ -543,7 +547,7 @@ int klee_enter_readlinkat(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev)
  *
  * Both can cause ABI mismatches (host binary + sandbox libraries → crash).
  * We detect these and rewrite the execve to use the correctly translated
- * interpreter/loader, building the full argv chain in the tracee's stack.
+ * interpreter/loader, building the full argv chain in scratch memory.
  */
 
 /*
@@ -632,6 +636,38 @@ static void exec_comm_name(const char *raw_path, const char *host_path,
     out[0] = '\0';
 }
 
+/* Reserve space before running any exec handlers. A vfork/posix_spawn
+ * child shares its parent's mappings until exec, so reserving ARG_MAX on
+ * every launch can exhaust the launcher's address-space limit. */
+size_t klee_exec_scratch_size(KleeProcess *proc, KleeInterceptor *ic, const KleeEvent *ev)
+{
+    long limit = sysconf(_SC_ARG_MAX);
+    size_t max_args = limit > 0 ? (size_t)limit : 131072;
+    if (ev->syscall_nr == KLEE_SYS_execve) {
+        char name[PATH_MAX];
+        if (klee_read_path(ic, ev->pid, name, sizeof(name),
+                           (void *)(uintptr_t)ev->args[0]) > 0 &&
+            (klee_nested_is_bwrap(name) ||
+             (proc->sandbox && proc->sandbox->zypak_detected &&
+              klee_zypak_is_flatpak_spawn(name)))) {
+            /* Nested launchers may rebuild strings, argv and envp, then
+             * rebuild argv again for a script or a different loader. */
+            return 3 * max_args;
+        }
+    }
+
+    /* Ordinary execs reuse the caller's strings. Allow for an interpreter
+     * prefix and a short vector, and check if more pointers are needed. */
+    uint64_t argv = ev->args[ev->syscall_nr == KLEE_SYS_execve ? 1 : 2];
+    size_t stride = klee_abi_ptr_size(proc->abi);
+    for (size_t offset = 0; argv && offset < 2 * PATH_MAX; offset += stride) {
+        uint64_t ptr;
+        if (klee_abi_read_ptr(ic, ev->pid, proc->abi, argv + offset, &ptr) < 0 || !ptr)
+            return 4 * PATH_MAX;
+    }
+    return argv ? max_args + 2 * PATH_MAX : 4 * PATH_MAX;
+}
+
 /* Build the interpreter prefix followed by the original argv[1..]. */
 static int stage_exec_argv(KleeProcess *proc, KleeInterceptor *ic,
                            const char *const *prefix, size_t prefix_count,
@@ -698,13 +734,7 @@ static int handle_exec_interp(KleeProcess *proc, KleeInterceptor *ic,
     if (!proc->translated_path[0])
         return 0;
 
-    KleeResolveCtx ctx = {
-        .mount_table = proc->sandbox->mount_table,
-        .fd_table = proc->fd_table,
-        .tracee_pid = proc->real_pid,
-        .vcwd = proc->vcwd,
-        .vroot = klee_mount_table_get_root(proc->sandbox->mount_table),
-    };
+    KleeResolveCtx ctx = path_context(proc);
     char current_host[PATH_MAX], current_guest[PATH_MAX];
     strcpy(current_host, proc->translated_path);
     strcpy(current_guest, proc->resolved_guest);
@@ -718,10 +748,14 @@ static int handle_exec_interp(KleeProcess *proc, KleeInterceptor *ic,
     size_t depth = 0;
     int binary = -1;
     for (;;) {
-        int fd = open(current_host, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        /* Avoid opening devices while probing executable formats.
+         * Recheck the open file in case the path changed meanwhile. */
+        struct stat st;
+        if (stat(current_host, &st) < 0 || !S_ISREG(st.st_mode))
+            break;
+        int fd = open(current_host, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
         if (fd < 0)
             break;
-        struct stat st;
         if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
             close(fd);
             break;
@@ -911,13 +945,7 @@ int klee_enter_execve(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev)
         if (rc <= 0)
             return rc < 0 ? rc : -ENOENT;
 
-        KleeResolveCtx ctx = {
-            .mount_table = proc->sandbox->mount_table,
-            .fd_table = proc->fd_table,
-            .tracee_pid = proc->real_pid,
-            .vcwd = proc->vcwd,
-            .vroot = klee_mount_table_get_root(proc->sandbox->mount_table),
-        };
+        KleeResolveCtx ctx = path_context(proc);
         rc = klee_path_resolve(&ctx, proc->saved_path, proc->resolved_guest, AT_FDCWD);
         if (rc < 0)
             return rc;
@@ -986,24 +1014,62 @@ int klee_enter_execveat(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev)
 }
 
 typedef struct {
-    KleeMount *mount;
+    uint64_t mount_id;
+    KleeOverlayMount *overlay;
     bool mount_root;
     char relative[PATH_MAX];
-} OverlayOperand;
+} PathOperand;
+
+/* A virtual symlink is a directory entry on its containing bind. */
+static KleeMount *operand_mount(const KleeMountTable *table, const char *path)
+{
+    KleeMount *mount = klee_mount_table_resolve(table, path);
+    if (mount && mount->type == MOUNT_SYMLINK) {
+        char parent[PATH_MAX];
+        strcpy(parent, path);
+        char *slash = strrchr(parent, '/');
+        if (slash) {
+            if (slash == parent)
+                slash++;
+            *slash = '\0';
+            KleeMount *dir = klee_mount_table_resolve(table, parent);
+            if (!dir || !dir->overlay)
+                mount = dir;
+        }
+    }
+    return mount;
+}
 
 /* Resolve both operands before permitting any change to an upper layer. */
 static int lookup_operand(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev,
-                           int path_idx, int dir_idx, bool nofollow, OverlayOperand *out)
+                           int path_idx, int dir_idx, bool nofollow, PathOperand *out)
 {
     int rc = translate_path_arg_for(proc, ic, ev, path_idx, dir_idx, nofollow,
                                     KLEE_OV_LOOKUP);
     if (rc < 0 || !proc->resolved_guest[0] || !proc->sandbox || !proc->sandbox->mount_table)
         return rc;
+    /* The resolver verifies a final dot names a directory. Never apply
+     * a name operation to the directory itself in place of that dot. */
+    size_t length = strlen(proc->saved_path);
+    while (length && proc->saved_path[length - 1] == '/')
+        length--;
+    if (length && proc->saved_path[length - 1] == '.' &&
+        (length == 1 || proc->saved_path[length - 2] == '/')) {
+        switch (ev->syscall_nr) {
+        case KLEE_SYS_unlink: return -EISDIR;
+        case KLEE_SYS_unlinkat: return ev->args[2] & AT_REMOVEDIR ? -EINVAL : -EISDIR;
+        case KLEE_SYS_rmdir: return -EINVAL;
+        case KLEE_SYS_link: return path_idx == 1 ? -EEXIST : -EPERM;
+        case KLEE_SYS_linkat: return path_idx == 3 ? -EEXIST : -EPERM;
+        default: return -EBUSY;
+        }
+    }
     KleeMountTable *table = proc->sandbox->mount_table;
-    KleeMount *mount = klee_mount_table_resolve(table, proc->resolved_guest);
+    KleeMount *mount = operand_mount(table, proc->resolved_guest);
+    out->mount_id = mount ? mount->id : 0;
     if (!mount || !mount->overlay)
         return 0;
-    out->mount = mount;
+    out->overlay = mount->overlay;
     RadixNode *exact = klee_radix_find_exact(table->tree, proc->resolved_guest);
     out->mount_root = exact && exact->mount == mount;
     rc = klee_mount_table_overlay_relative(table, proc->resolved_guest,
@@ -1085,25 +1151,23 @@ static int enter_rename(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev,
                         int old_idx, int olddir_idx, int new_idx,
                         int newdir_idx, unsigned int flags)
 {
-    OverlayOperand old = {0}, new = {0};
+    PathOperand old = {0}, new = {0};
     int rc = lookup_operand(proc, ic, ev, old_idx, olddir_idx, true, &old);
-    if (rc == 0)
-        rc = check_readonly(proc, ev->syscall_nr);
     if (rc == 0)
         rc = lookup_operand(proc, ic, ev, new_idx, newdir_idx, true, &new);
     if (rc < 0)
         return rc;
-    if (old.mount != new.mount)
+    if (old.mount_id != new.mount_id)
         return -EXDEV;
     rc = check_readonly(proc, ev->syscall_nr);
-    if (rc < 0 || !old.mount)
+    if (rc < 0 || !old.overlay)
         return rc;
     if (old.mount_root || new.mount_root)
         return -EBUSY;
     rc = overlay_credentials(ev->pid);
     if (rc < 0)
         return rc;
-    return overlay_result(ev, klee_overlay_rename(old.mount->overlay,
+    return overlay_result(ev, klee_overlay_rename(old.overlay,
                                                   old.relative, new.relative, flags));
 }
 
@@ -1142,18 +1206,18 @@ int klee_enter_mkdirat(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev)
 static int enter_remove(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev,
                         int path_idx, int dir_idx, bool directory)
 {
-    OverlayOperand path = {0};
+    PathOperand path = {0};
     int rc = lookup_operand(proc, ic, ev, path_idx, dir_idx, true, &path);
     if (rc == 0)
         rc = check_readonly(proc, ev->syscall_nr);
-    if (rc < 0 || !path.mount)
+    if (rc < 0 || !path.overlay)
         return rc;
     if (path.mount_root)
         return directory ? -EBUSY : -EISDIR;
     rc = overlay_credentials(ev->pid);
     if (rc < 0)
         return rc;
-    return overlay_result(ev, klee_overlay_remove(path.mount->overlay, path.relative,
+    return overlay_result(ev, klee_overlay_remove(path.overlay, path.relative,
                                                   directory));
 }
 
@@ -1175,20 +1239,6 @@ int klee_enter_unlinkat(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev)
     return enter_remove(proc, ic, ev, 1, 0, (flags & AT_REMOVEDIR) != 0);
 }
 
-/* A procfd names an open description. Its recorded layer may differ from
- * what a fresh lookup of the pathname would find after copy-up or rename. */
-static int self_proc_fd(const KleeProcess *proc)
-{
-    if (!proc->resolved_guest[0])
-        return -1;
-    int pid, fd;
-    char extra;
-    if (sscanf(proc->resolved_guest, "/proc/%d/fd/%d%c", &pid, &fd, &extra) != 2 ||
-        pid != proc->real_pid || fd < 0)
-        return -1;
-    return fd;
-}
-
 static int enter_link(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev,
                       int old_idx, int olddir_idx, int new_idx,
                       int newdir_idx, int flags)
@@ -1202,7 +1252,7 @@ static int enter_link(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev,
                                (const void *)(uintptr_t)ev->args[old_idx], 1) == 0 &&
                  first == '\0';
     int source_fd = by_fd ? (int)ev->args[olddir_idx] : -1;
-    OverlayOperand old = {0}, new = {0};
+    PathOperand old = {0}, new = {0};
     int rc = 0;
     if (!by_fd) {
         rc = lookup_operand(proc, ic, ev, old_idx, olddir_idx,
@@ -1210,31 +1260,42 @@ static int enter_link(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev,
         if (rc < 0)
             return rc;
         if (flags & AT_SYMLINK_FOLLOW)
-            source_fd = self_proc_fd(proc);
+            source_fd = klee_path_proc_fd(proc->translated_path, proc->real_pid,
+                                           proc->real_tgid);
     }
     rc = lookup_operand(proc, ic, ev, new_idx, newdir_idx, true, &new);
-    if (rc == 0)
-        rc = check_readonly(proc, ev->syscall_nr);
     if (rc < 0)
         return rc;
 
     if (by_fd || source_fd >= 0) {
-        uint64_t mount_id = 0;
+        /* A procfd can refer to a lower file even after copy-up. */
         bool upper = false;
-        klee_fd_table_get_overlay(proc->fd_table, source_fd, &mount_id, &upper);
-        if (mount_id != (new.mount ? new.mount->id : 0) || (mount_id && !upper))
+        klee_fd_table_get_overlay(proc->fd_table, source_fd, &old.mount_id, &upper);
+        if (old.mount_id && !upper)
             return -EXDEV;
-        return new.mount ? translate_path_arg_for(proc, ic, ev, new_idx, newdir_idx,
-                                                    true, KLEE_OV_CREATE_EXCL) : 0;
+        if (!old.mount_id && proc->sandbox) {
+            KleeResolveCtx ctx = path_context(proc);
+            char guest[PATH_MAX];
+            if (new.overlay)
+                return -EXDEV;
+            if (klee_path_fd(&ctx, source_fd, guest) == 0) {
+                KleeMount *mount = operand_mount(ctx.mount_table, guest);
+                old.mount_id = mount ? mount->id : 0;
+            }
+        }
     }
-    if (old.mount != new.mount)
+    if (old.mount_id != new.mount_id)
         return -EXDEV;
-    if (!old.mount)
-        return 0;
+    rc = check_readonly(proc, ev->syscall_nr);
+    if (rc < 0 || !new.overlay)
+        return rc;
+    if (by_fd || source_fd >= 0)
+        return translate_path_arg_for(proc, ic, ev, new_idx, newdir_idx,
+                                       true, KLEE_OV_CREATE_EXCL);
     rc = overlay_credentials(ev->pid);
     if (rc < 0)
         return rc;
-    return overlay_result(ev, klee_overlay_link(old.mount->overlay, old.relative, new.relative));
+    return overlay_result(ev, klee_overlay_link(old.overlay, old.relative, new.relative));
 }
 
 int klee_enter_link(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev)
@@ -1300,10 +1361,7 @@ int klee_enter_fchownat(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev)
 {
     /* fchownat(dirfd, path, uid, gid, flags) */
     bool nofollow = (ev->args[4] & AT_SYMLINK_NOFOLLOW) != 0;
-    int rc = translate_path_arg_for(proc, ic, ev, 1, 0, nofollow,
-                                    KLEE_OV_SETATTR);
-    if (rc < 0) return rc;
-    return check_readonly(proc, ev->syscall_nr);
+    return enter_path_at(proc, ic, ev, 1, 0, nofollow, true);
 }
 
 int klee_enter_truncate(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev)
@@ -2157,16 +2215,19 @@ int klee_enter_inotify_add_watch(KleeProcess *proc, KleeInterceptor *ic,
 #define FAN_MARK_DONT_FOLLOW 0x00000004
 #endif
 
-/* A read-only check for "the file this descriptor refers to", used when a
- * path argument is NULL (utimensat(fd, NULL, ...) is futimens). */
-static int check_readonly_fd(KleeProcess *proc, int fd, int syscall_nr)
+/* Descriptor metadata calls, including futimens and AT_EMPTY_PATH. */
+int klee_enter_fd_setattr(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev)
 {
-    if (!proc->sandbox || !proc->sandbox->mount_table || !proc->fd_table)
+    (void)ic;
+    if (!proc->sandbox || !proc->sandbox->mount_table)
         return 0;
-    const char *vpath = klee_fd_table_get(proc->fd_table, fd);
-    if (!vpath)
+    KleeResolveCtx ctx = path_context(proc);
+    int fd = (int)ev->args[0];
+    char guest[PATH_MAX];
+    if (klee_path_fd(&ctx, fd, guest) < 0)
         return 0;
-    if (klee_readonly_check_path(proc->sandbox->mount_table, vpath, syscall_nr))
+    if (klee_mount_table_is_readonly(ctx.mount_table, guest) ||
+        fd_on_lower(proc, fd, guest))
         return -EROFS;
     return 0;
 }
@@ -2176,15 +2237,17 @@ static int check_readonly_fd(KleeProcess *proc, int fd, int syscall_nr)
 static int enter_path_at(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev,
                          int path_idx, int dirfd_idx, bool nofollow, bool write)
 {
-    if (!ev->args[path_idx]) {
-        if (write && dirfd_idx >= 0)
-            return check_readonly_fd(proc, (int)ev->args[dirfd_idx],
-                                     ev->syscall_nr);
-        return 0;
-    }
     int rc = translate_path_arg_for(proc, ic, ev, path_idx, dirfd_idx, nofollow,
                                     write ? KLEE_OV_SETATTR : KLEE_OV_READ);
     if (rc < 0) return rc;
+    if (write && dirfd_idx == 0 && !proc->saved_path[0]) {
+        bool timestamps = ev->syscall_nr == KLEE_SYS_utimensat ||
+                          ev->syscall_nr == KLEE_SYS_futimesat;
+        int flags = ev->syscall_nr == KLEE_SYS_fchownat ? ev->args[4] : ev->args[3];
+        if ((!ev->args[path_idx] && timestamps) ||
+            (ev->syscall_nr != KLEE_SYS_futimesat && (flags & AT_EMPTY_PATH)))
+            return klee_enter_fd_setattr(proc, ic, ev);
+    }
     return write ? check_readonly(proc, ev->syscall_nr) : 0;
 }
 
@@ -2302,13 +2365,7 @@ static int stage_unix_addr(KleeProcess *proc, KleeInterceptor *ic,
     char guest[sizeof(sun.sun_path) + 1];
     memcpy(guest, sun.sun_path, sizeof(sun.sun_path));
     guest[sizeof(sun.sun_path)] = '\0';
-    KleeResolveCtx ctx = {
-        .mount_table = proc->sandbox->mount_table,
-        .fd_table = proc->fd_table,
-        .tracee_pid = proc->real_pid,
-        .vcwd = proc->vcwd,
-        .vroot = klee_mount_table_get_root(proc->sandbox->mount_table),
-    };
+    KleeResolveCtx ctx = path_context(proc);
     char resolved[PATH_MAX], host[PATH_MAX];
     int rc = creating ? klee_path_resolve_nofollow(&ctx, guest, resolved, AT_FDCWD) :
                         klee_path_resolve(&ctx, guest, resolved, AT_FDCWD);
