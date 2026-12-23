@@ -12,15 +12,10 @@
 void klee_config_init(KleeConfig *cfg)
 {
     memset(cfg, 0, sizeof(*cfg));
-    cfg->seccomp_fd = -1;
     cfg->info_fd = -1;
     cfg->json_status_fd = -1;
     cfg->sync_fd = -1;
     cfg->block_fd = -1;
-    cfg->userns_fd = -1;
-    cfg->userns2_fd = -1;
-    cfg->pidns_fd = -1;
-    cfg->userns_block_fd = -1;
     cfg->uid = (uid_t)-1;
     cfg->gid = (gid_t)-1;
     cfg->pending_perms = 0755;
@@ -81,7 +76,7 @@ void klee_config_destroy(KleeConfig *cfg)
         free(cfg->cap_drop[i]);
     free(cfg->cap_drop);
 
-    free(cfg->add_seccomp_fds);
+    free(cfg->compat_fds);
 
     for (int i = 0; i < cfg->pending_overlay_src_count; i++)
         free(cfg->pending_overlay_srcs[i]);

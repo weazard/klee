@@ -101,16 +101,12 @@ typedef struct klee_config {
     bool as_pid1;
 
     /* File descriptors */
-    int seccomp_fd;
-    int *add_seccomp_fds;
-    int add_seccomp_fd_count;
+    int *compat_fds; /* accepted launcher inputs, closed before fork */
+    int compat_fd_count;
     int info_fd;
     int json_status_fd;
     int sync_fd;
     int block_fd;
-    int userns_fd;
-    int userns2_fd;
-    int pidns_fd;
 
     /* Lock files */
     char **lock_files;
@@ -159,9 +155,6 @@ typedef struct klee_config {
 
     /* bwrap 0.12: tolerate sandbox setup failures (fail-open) */
     bool not_a_security_boundary;
-
-    /* User namespace block fd */
-    int userns_block_fd;
 
     /* SELinux labels */
     char *exec_label;

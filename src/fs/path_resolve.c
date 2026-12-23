@@ -9,6 +9,8 @@
 #include "util/log.h"
 
 #include <string.h>
+#include <limits.h>
+#include <stdlib.h>
 #include <errno.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -78,6 +80,41 @@ static int check_beneath(const char *path, const char *root)
 
 static int resolve_symlink(ResolveState *state, const char *link_target,
                             const char *remaining);
+static int proc_fd_path(const KleeResolveCtx *ctx, int fd, char *guest, bool directory);
+
+/* Recognize only the calling process's own magic links. */
+int klee_path_proc_fd(const char *path, pid_t pid, pid_t tgid)
+{
+    if (pid <= 0 || strncmp(path, "/proc/", 6))
+        return -1;
+    const char *p = path + 6;
+    char *end;
+    if (!strncmp(p, "self/", 5))
+        p += 5;
+    else if (!strncmp(p, "thread-self/", 12))
+        p += 12;
+    else {
+        if (*p < '1' || *p > '9')
+            return -1;
+        long id = strtol(p, &end, 10);
+        if (*end != '/' || (id != pid && id != tgid))
+            return -1;
+        p = end + 1;
+    }
+    if (!strncmp(p, "task/", 5)) {
+        p += 5;
+        if (*p < '1' || *p > '9' || strtol(p, &end, 10) != pid || *end != '/')
+            return -1;
+        p = end + 1;
+    }
+    if (!strcmp(p, "cwd"))
+        return AT_FDCWD;
+    if (strncmp(p, "fd/", 3) || p[3] < '0' || p[3] > '9' ||
+        (p[3] == '0' && p[4]))
+        return -1;
+    long fd = strtol(p + 3, &end, 10);
+    return *end || fd > INT_MAX ? -1 : (int)fd;
+}
 
 static int resolve_components(ResolveState *state, const char *path)
 {
@@ -96,9 +133,26 @@ static int resolve_components(ResolveState *state, const char *path)
             p++;
         size_t comp_len = (size_t)(p - comp_start);
 
-        /* Handle "." */
-        if (comp_len == 1 && comp_start[0] == '.')
+        /* A final "/." requires the preceding name to be a directory.
+         * Check this before a write can trigger copy-up or creation. */
+        if (comp_len == 1 && comp_start[0] == '.') {
+            const char *rest = p;
+            while (*rest == '/')
+                rest++;
+            if (!*rest) {
+                int rc = klee_mount_table_translate(state->ctx->mount_table,
+                                                     state->guest_path,
+                                                     state->host_path, PATH_MAX);
+                if (rc < 0)
+                    return rc;
+                struct stat st;
+                if (stat(state->host_path, &st) < 0)
+                    return -errno;
+                if (!S_ISDIR(st.st_mode))
+                    return -ENOTDIR;
+            }
             continue;
+        }
 
         /* Handle ".." */
         if (comp_len == 2 && comp_start[0] == '.' && comp_start[1] == '.') {
@@ -123,6 +177,32 @@ static int resolve_components(ResolveState *state, const char *path)
         if (rc < 0)
             return rc;
 
+        /* Expand process names after canonicalizing the prefix and before
+         * following cwd/fd links. Only init has a different PID. */
+        const KleeResolveCtx *ctx = state->ctx;
+        char *guest = state->guest_path;
+        if (ctx->tracee_tgid > 0 && !strncmp(guest, "/proc/", 6)) {
+            bool self = !strcmp(guest + 6, "self");
+            if (self || !strcmp(guest + 6, "thread-self")) {
+                bool follow = *p || !(ctx->flags & KLEE_RESOLVE_NOFOLLOW_LAST);
+                if (follow && (ctx->flags & KLEE_RESOLVE_NO_SYMLINKS))
+                    return -ELOOP;
+                if (follow && self)
+                    snprintf(guest, PATH_MAX, "/proc/%d", ctx->tracee_tgid);
+                else if (follow)
+                    snprintf(guest, PATH_MAX, "/proc/%d/task/%d",
+                             ctx->tracee_tgid, ctx->tracee_pid);
+            } else if (ctx->proc_init_pid > 0 && !strcmp(guest + 6, "1")) {
+                snprintf(guest, PATH_MAX, "/proc/%d", ctx->proc_init_pid);
+            } else if (ctx->proc_init_pid > 0 && comp_len == 1 && *comp_start == '1') {
+                char *tail = guest + 6;
+                tail += strspn(tail, "0123456789");
+                if (tail != guest + 6 && !strcmp(tail, "/task/1"))
+                    snprintf(tail, PATH_MAX - (size_t)(tail - guest),
+                             "/task/%d", ctx->proc_init_pid);
+            }
+        }
+
         /* Translate through mount table to get host path */
         rc = klee_mount_table_translate_nofollow(state->ctx->mount_table,
                                                   state->guest_path,
@@ -143,43 +223,43 @@ static int resolve_components(ResolveState *state, const char *path)
 
         /* Check if this is a symlink (on the host filesystem) */
         if (!is_last_component) {
+            /* Resolve a directory prefix from the same guest view as
+             * openat(dirfd, ...). Never read /proc/self/fd in the
+             * supervisor to discover what the tracee's fd refers to.
+             * A bare procfd must still reach the kernel as a magic link,
+             * even when its file has been renamed or unlinked. */
+            int fd = klee_path_proc_fd(state->host_path, state->ctx->tracee_pid,
+                                        state->ctx->tracee_tgid);
             struct stat st;
-            if (lstat(state->host_path, &st) == 0 && S_ISLNK(st.st_mode)) {
+            if (fd != -1) {
+                if (state->ctx->flags & (KLEE_RESOLVE_NO_SYMLINKS |
+                                         KLEE_RESOLVE_NO_MAGICLINKS))
+                    return -ELOOP;
+                if (fd == AT_FDCWD || *p) {
+                    rc = proc_fd_path(state->ctx, fd, state->guest_path, true);
+                    if (rc < 0 && rc != -EBADF)
+                        return rc;
+                }
+            } else if (!lstat(state->host_path, &st) && S_ISLNK(st.st_mode)) {
                 bool in_proc = strncmp(state->host_path, "/proc/", 6) == 0;
                 if ((state->ctx->flags & KLEE_RESOLVE_NO_SYMLINKS) ||
                     (in_proc && (state->ctx->flags & KLEE_RESOLVE_NO_MAGICLINKS)))
                     return -ELOOP;
-                char link_target[PATH_MAX];
-                ssize_t link_len = readlink(state->host_path, link_target,
-                                            sizeof(link_target));
-                if (link_len < 0)
-                    return -errno;
-                if (link_len == (ssize_t)sizeof(link_target))
-                    return -ENAMETOOLONG;
-                link_target[link_len] = '\0';
-
-                /* Don't follow symlinks under /proc/.  All /proc symlinks
-                 * are kernel magic links (proc fd, exe, cwd, etc.)
-                 * whose targets are host-namespace paths, not guest
-                 * paths.  Following them in userspace resolution would
-                 * produce incorrect mount table translations.  Let the
-                 * kernel resolve them at syscall time. */
+                /* Other /proc links name host objects. Let the kernel
+                 * follow these instead of treating them as guest paths. */
                 if (!in_proc) {
-                    state->depth++;
-                    if (state->depth > KLEE_MAX_SYMLINK_DEPTH)
+                    if (++state->depth > KLEE_MAX_SYMLINK_DEPTH)
                         return -ELOOP;
-
-                    /* Remove the symlink component from guest path */
+                    char target[PATH_MAX];
+                    ssize_t n = readlink(state->host_path, target, sizeof(target));
+                    if (n < 0)
+                        return -errno;
+                    if (n == (ssize_t)sizeof(target))
+                        return -ENAMETOOLONG;
+                    target[n] = '\0';
                     path_pop(state->guest_path);
-
-                    /* Resolve the symlink target */
-                    rc = resolve_symlink(state, link_target, p);
-                    if (rc < 0)
-                        return rc;
-
-                    return 0; /* resolve_symlink handles remaining path */
+                    return resolve_symlink(state, target, p);
                 }
-                /* Magic link: fall through, treat as non-symlink */
             }
         }
 
@@ -243,12 +323,12 @@ static int resolve_symlink(ResolveState *state, const char *link_target,
          * absolute symlinks cannot escape the vroot. */
         const char *vroot = state->ctx->vroot ? state->ctx->vroot : "/";
         snprintf(state->guest_path, PATH_MAX, "%s", vroot);
-        snprintf(combined, sizeof(combined), "%s/%s", link_target, remaining);
-    } else {
-        /* Relative symlink: resolve relative to current position */
-        snprintf(combined, sizeof(combined), "%s/%s", link_target, remaining);
     }
 
+    /* The unconsumed suffix already includes its leading slash. */
+    int n = snprintf(combined, sizeof(combined), "%s%s", link_target, remaining);
+    if (n < 0 || (size_t)n >= sizeof(combined))
+        return -ENAMETOOLONG;
     return resolve_components(state, combined);
 }
 
@@ -282,28 +362,20 @@ int klee_path_resolve(KleeResolveCtx *ctx, const char *guest_path,
     return 0;
 }
 
-int klee_path_dirfd(const KleeResolveCtx *ctx, int dirfd, char *guest)
+static int proc_fd_path(const KleeResolveCtx *ctx, int fd, char *guest, bool directory)
 {
-    if (dirfd == AT_FDCWD) {
-        if (ctx->vcwd && !ctx->vcwd[0])
-            return -EBADF;
-        snprintf(guest, PATH_MAX, "%s", ctx->vcwd ? ctx->vcwd : "/");
-        return 0;
-    }
-    const char *saved = klee_fd_table_get(ctx->fd_table, dirfd);
-    if (saved) {
-        snprintf(guest, PATH_MAX, "%s", saved);
-        return 0;
-    }
-    if (ctx->tracee_pid <= 0 || dirfd < 0)
+    if (ctx->tracee_pid <= 0 || (fd < 0 && fd != AT_FDCWD))
         return -EBADF;
 
     char proc_fd[64], host[PATH_MAX];
-    snprintf(proc_fd, sizeof(proc_fd), "/proc/%d/fd/%d", ctx->tracee_pid, dirfd);
+    if (fd == AT_FDCWD)
+        snprintf(proc_fd, sizeof(proc_fd), "/proc/%d/cwd", ctx->tracee_pid);
+    else
+        snprintf(proc_fd, sizeof(proc_fd), "/proc/%d/fd/%d", ctx->tracee_pid, fd);
     struct stat st;
     if (stat(proc_fd, &st) < 0)
         return -EBADF;
-    if (!S_ISDIR(st.st_mode))
+    if (directory && !S_ISDIR(st.st_mode))
         return -ENOTDIR;
     ssize_t n = readlink(proc_fd, host, sizeof(host));
     if (n < 0 || n == (ssize_t)sizeof(host))
@@ -313,9 +385,48 @@ int klee_path_dirfd(const KleeResolveCtx *ctx, int dirfd, char *guest)
     if (stat(host, &current) < 0 ||
         st.st_ino != current.st_ino || st.st_dev != current.st_dev)
         return -EBADF;
-    if (klee_mount_table_host_to_guest(ctx->mount_table, host, guest, PATH_MAX) < 0)
+    /* Prefer the original guest spelling when several binds use the
+     * same source. A directory might have moved since it was opened. */
+    const char *saved = fd == AT_FDCWD ? ctx->vcwd : klee_fd_table_get(ctx->fd_table, fd);
+    if (saved && saved[0]) {
+        char check[PATH_MAX];
+        if (klee_mount_table_translate_access(ctx->mount_table, saved, check,
+                                                sizeof(check), KLEE_OV_READ) == 0 &&
+            !strcmp(check, host)) {
+            strcpy(guest, saved);
+            return 0;
+        }
+    }
+    if (klee_mount_table_host_to_guest(ctx->mount_table, host, guest, PATH_MAX,
+                                       directory) < 0)
         return -EBADF;  /* no equivalent guest path; keep kernel dirfd semantics */
     return 0;
+}
+
+static int fd_path(const KleeResolveCtx *ctx, int fd, char *guest, bool directory)
+{
+    const char *saved = fd == AT_FDCWD ? (ctx->vcwd ? ctx->vcwd : "/") :
+                                         klee_fd_table_get(ctx->fd_table, fd);
+    if (!saved)
+        return proc_fd_path(ctx, fd, guest, directory);
+    if (!saved[0])
+        return -EBADF;
+    snprintf(guest, PATH_MAX, "%s", saved);
+    return 0;
+}
+
+int klee_path_dirfd(const KleeResolveCtx *ctx, int dirfd, char *guest)
+{
+    /* A tracked name can refer to a different directory after rename.
+     * Use it as a hint only, just as for /proc/self/fd/N/relative. */
+    if (dirfd >= 0 && ctx->tracee_pid > 0)
+        return proc_fd_path(ctx, dirfd, guest, true);
+    return fd_path(ctx, dirfd, guest, true);
+}
+
+int klee_path_fd(const KleeResolveCtx *ctx, int fd, char *guest)
+{
+    return fd_path(ctx, fd, guest, false);
 }
 
 int klee_path_guest_to_host(KleeResolveCtx *ctx, const char *guest_path,

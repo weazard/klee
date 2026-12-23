@@ -21,6 +21,7 @@ int klee_enter_access(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev);
 int klee_enter_faccessat(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev);
 int klee_enter_readlink(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev);
 int klee_enter_readlinkat(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev);
+size_t klee_exec_scratch_size(KleeProcess *proc, KleeInterceptor *ic, const KleeEvent *ev);
 int klee_enter_execve(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev);
 int klee_enter_execveat(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev);
 
@@ -37,6 +38,7 @@ int klee_enter_linkat(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev);
 int klee_enter_symlink(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev);
 int klee_enter_symlinkat(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev);
 int klee_enter_chmod(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev);
+int klee_enter_fd_setattr(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev);
 int klee_enter_fchmodat(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev);
 int klee_enter_chown(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev);
 int klee_enter_lchown(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev);

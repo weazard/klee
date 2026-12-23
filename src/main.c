@@ -302,6 +302,15 @@ int main(int argc, char **argv)
         }
     }
 
+    /* Ignore unused numbers before opening internal files or sockets that
+     * might reuse them. Monitor descriptors have their own lifetime. */
+    for (int i = 0; i < cfg.compat_fd_count; i++) {
+        int fd = cfg.compat_fds[i];
+        if (fcntl(fd, F_GETFD) < 0 || fd == cfg.info_fd || fd == cfg.json_status_fd ||
+            fd == cfg.sync_fd || fd == cfg.block_fd)
+            cfg.compat_fds[i] = -1;
+    }
+
     rc = klee_event_install_shutdown_handlers();
     if (rc < 0) {
         KLEE_ERROR("cannot install signal handlers: %s", strerror(-rc));
@@ -405,6 +414,13 @@ int main(int argc, char **argv)
         }
     }
 
+    /* Mount data may share a launcher fd. Release it after mount setup,
+     * before any helpers or the guest start. */
+    for (int i = 0; i < cfg.compat_fd_count; i++) {
+        if (cfg.compat_fds[i] >= 0)
+            close(cfg.compat_fds[i]);
+    }
+
     /* Auto-provision private /tmp when user namespace virtualization is
      * active and the real UID differs from the virtual UID.  Without
      * this, programs that construct UID-based paths under /tmp (tmux
@@ -498,11 +514,6 @@ int main(int argc, char **argv)
         cfg.unshare_pid = false;
         sandbox->unshare_pid = false;
     }
-
-    /* Create host-side mirrors for /run/host mounts so the kernel
-     * can follow host-side symlinks that reference guest paths
-     * (e.g. pressure-vessel runtime library overlays). */
-    klee_mount_table_create_host_mirrors(mount_table);
 
     /* Expose Flatpak GL extension libraries at the standard library
      * search path.  GL extensions are bind-mounted under

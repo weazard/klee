@@ -119,10 +119,11 @@ typedef struct klee_process {
     uint64_t syscall_args[6];      /* canonical arguments, saved at entry */
     uint64_t original_regs[6];    /* full register values overwritten by Klee */
     unsigned changed_args;        /* bits for the physical argument registers */
-    uint64_t scratch_top;
-    uint64_t scratch_cursor;
-    uint64_t stack_start;
-    uint64_t stack_end;
+    struct klee_scratch_pool *scratch_pool; /* shared with CLONE_VM */
+    struct klee_scratch_region *scratch;    /* private to this task */
+    size_t scratch_used;
+    size_t mapping_size;                    /* pending injected mmap */
+    int mapping_error;
     char next_exe[PATH_MAX];       /* committed only by an exec event */
     bool next_skip_uid_virt;
     char saved_path[PATH_MAX];      /* original guest path */
@@ -171,6 +172,8 @@ void klee_process_unshare(KleeProcess *proc, unsigned long flags);
 
 /* Handle exec: clear cloexec FDs, update vexe */
 void klee_process_exec(KleeProcess *proc, const char *new_exe);
+/* Stage a private mount view until this exec succeeds or fails. */
+int klee_process_begin_mount_exec(KleeProcess *proc);
 void klee_process_finish_mount_exec(KleeProcess *proc, bool success);
 
 /* Create/destroy sandbox */

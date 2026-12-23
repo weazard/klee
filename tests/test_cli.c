@@ -157,12 +157,15 @@ TEST(fd_options)
     KleeConfig cfg;
     klee_config_init(&cfg);
     char *argv[] = { "--info-fd", "3", "--json-status-fd", "4", "--seccomp", "5",
+                     "--add-seccomp-fd", "6", "--userns", "7", "--pidns-fd", "8",
                      "--", "/bin/sh" };
-    int rc = klee_cli_parse(&cfg, 8, argv);
+    int rc = klee_cli_parse(&cfg, sizeof(argv) / sizeof(argv[0]), argv);
     assert(rc == 0);
     assert(cfg.info_fd == 3);
     assert(cfg.json_status_fd == 4);
-    assert(cfg.seccomp_fd == 5);
+    assert(cfg.compat_fd_count == 4);
+    for (int i = 0; i < cfg.compat_fd_count; i++)
+        assert(cfg.compat_fds[i] == 5 + i);
     klee_config_destroy(&cfg);
 }
 

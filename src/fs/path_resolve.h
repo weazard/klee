@@ -29,6 +29,8 @@ typedef struct klee_resolve_ctx {
     const KleeMountTable *mount_table;
     const KleeFdTable *fd_table;
     pid_t tracee_pid;        /* /proc fallback for inherited or received FDs */
+    pid_t tracee_tgid;       /* /proc/self in a non-leader thread */
+    pid_t proc_init_pid;     /* host PID for /proc/1 in a virtual PID view */
     const char *vcwd;        /* virtual current working directory */
     const char *vroot;       /* virtual root (/) */
     const char *dirfd_path;  /* resolved dirfd path for RESOLVE_BENEATH */
@@ -50,6 +52,11 @@ typedef struct klee_resolve_ctx {
 int klee_path_resolve(KleeResolveCtx *ctx, const char *guest_path,
                        char *resolved, int dirfd);
 int klee_path_dirfd(const KleeResolveCtx *ctx, int dirfd, char *guest);
+/* As for dirfd, but also accepts regular files. */
+int klee_path_fd(const KleeResolveCtx *ctx, int fd, char *guest);
+
+/* Return the tracee's fd, AT_FDCWD for its cwd, or -1 for other paths. */
+int klee_path_proc_fd(const char *path, pid_t pid, pid_t tgid);
 
 /* Translate a guest path all the way to a host path.
  * First canonicalizes, then translates through mount table.

@@ -5,7 +5,9 @@
 #include "process/event.h"
 #include "process/memory.h"
 #include "process/regs.h"
+#include "process/scratch.h"
 #include "syscall/dispatch.h"
+#include "syscall/enter.h"
 #include "syscall/sysnum.h"
 #include "syscall/abi.h"
 #include "ns/pid_ns.h"
@@ -14,6 +16,7 @@
 #include "util/log.h"
 
 #include <stdlib.h>
+#include <sched.h>
 #include <string.h>
 #include <errno.h>
 #include <unistd.h>
@@ -258,8 +261,9 @@ static bool needs_syscall_exit(const KleeProcess *proc, int nr)
         return ids;
     case KLEE_SYS_getuid: case KLEE_SYS_geteuid: case KLEE_SYS_getgid:
     case KLEE_SYS_getegid: case KLEE_SYS_getresuid: case KLEE_SYS_getresgid:
-    case KLEE_SYS_recvmsg: case KLEE_SYS_getsockopt:
         return ids && !proc->skip_uid_virt;
+    case KLEE_SYS_recvmsg: case KLEE_SYS_getsockopt:
+        return (sb && sb->unshare_pid) || (ids && !proc->skip_uid_virt);
     case KLEE_SYS_getpid: case KLEE_SYS_getppid: case KLEE_SYS_gettid:
     case KLEE_SYS_getsid: case KLEE_SYS_setsid: case KLEE_SYS_getpgrp:
     case KLEE_SYS_getpgid: case KLEE_SYS_getdents: case KLEE_SYS_getdents64:
@@ -326,10 +330,9 @@ int klee_event_loop_handle(KleeEventLoop *el, KleeEvent *event)
         proc->demux_mem = false;
         proc->demux_dirty = false;
         proc->changed_args = 0;
-        proc->scratch_top = 0;
         proc->next_exe[0] = '\0';
         proc->next_skip_uid_virt = proc->skip_uid_virt;
-        proc->pending_clone_flags = 0;
+        proc->pending_clone_flags = event->syscall_nr == KLEE_SYS_vfork ? CLONE_VM : 0;
         /* A 32-bit socketcall/ipc becomes the real call it carries. */
         if (event->abi == KLEE_ABI_I386 && event->syscall_nr < 0)
             klee_abi_demux_enter(proc, el->interceptor, event);
@@ -340,9 +343,22 @@ int klee_event_loop_handle(KleeEventLoop *el, KleeEvent *event)
         proc->saved_path[0] = '\0';
         klee_arena_reset(proc->event_arena);
 
+        const KleeSyscallHandler *handler = klee_dispatch_get(event->syscall_nr);
+        if (ic->backend == INTERCEPT_PTRACE && handler && handler->enter) {
+            size_t extra = 0;
+            if (event->syscall_nr == KLEE_SYS_execve || event->syscall_nr == KLEE_SYS_execveat)
+                extra = klee_exec_scratch_size(proc, ic, event);
+            int prep = klee_scratch_prepare(proc, ic, extra);
+            if (prep < 0)
+                return prep;
+            if (prep > 0)
+                return resume_tracee(el, proc, 0);
+        }
+
         int rc = klee_dispatch_enter(proc, el->interceptor, event);
         if (rc == 0 && !event->emulated && ic->backend == INTERCEPT_PTRACE)
             rc = klee_abi_demux_commit(proc, ic);
+        proc->mapping_error = 0;
         memcpy(proc->syscall_args, event->args, sizeof(proc->syscall_args));
         if (rc < 0 || event->emulated) {
             /* Skip the tracee syscall and deliver its result. */
@@ -363,6 +379,13 @@ int klee_event_loop_handle(KleeEventLoop *el, KleeEvent *event)
          * whose entry we did not handle. */
         if (proc->state != PROC_STATE_SYSCALL_ENTER)
             return resume_tracee(el, proc, 0);
+        if (proc->mapping_size) {
+            int rc = klee_scratch_mapped(proc, ic, event->retval);
+            if (rc < 0)
+                return rc;
+            proc->state = PROC_STATE_RUNNING;
+            return resume_tracee(el, proc, 0);
+        }
         event->syscall_nr = proc->current_syscall;
         memcpy(event->args, proc->syscall_args, sizeof(event->args));
         if (proc->exec_previous_sandbox && event->retval < 0 &&
@@ -413,7 +436,6 @@ int klee_event_loop_handle(KleeEventLoop *el, KleeEvent *event)
         klee_process_exec(proc, proc->next_exe);
         proc->state = PROC_STATE_RUNNING;
         proc->changed_args = 0;
-        proc->stack_end = 0;
         return resume_tracee(el, proc, 0);
 
     case KLEE_EVENT_EXIT:

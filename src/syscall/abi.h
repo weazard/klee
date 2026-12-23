@@ -44,7 +44,7 @@ int klee_abi_write_ids(KleeProcess *proc, KleeInterceptor *ic, uint64_t addr,
 bool klee_abi_demux_enter(KleeProcess *proc, KleeInterceptor *ic,
                           KleeEvent *ev);
 /* After the enter handlers: if they changed arguments that live in the
- * socketcall argument array, stage a new array below the stack and point
+ * socketcall argument array, stage a new array in scratch memory and point
  * the real syscall at it. */
 int klee_abi_demux_commit(KleeProcess *proc, KleeInterceptor *ic);
 

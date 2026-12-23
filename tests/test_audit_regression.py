@@ -186,6 +186,27 @@ def syscall_arguments(tmp):
     backing.mkdir()
     (backing / "name").write_text("mounted")
     guest = tmp / "io-guest"
+    cc = shutil.which("cc")
+    if cc:
+        helper = tmp / "small-stack"
+        subprocess.run([cc, "-O2", "-o", helper, Path(__file__).with_name("test_scratch.c")],
+                       check=True)
+        run("--bind", backing, guest, "--", helper, guest / "name")
+
+    # A posix_spawn child may share the launcher's mappings until exec.
+    # A small exec must fit even with little address space left to reserve.
+    run("--bind", "/usr/bin", guest, "--", sys.executable, "-c", """
+import os, resource, sys
+with open("/proc/self/statm") as f:
+    used = int(f.read().split()[0]) * os.sysconf("SC_PAGE_SIZE")
+_, hard = resource.getrlimit(resource.RLIMIT_AS)
+soft = used + 1024 * 1024
+if hard == resource.RLIM_INFINITY or hard >= soft:
+    resource.setrlimit(resource.RLIMIT_AS, (soft, hard))
+    for _ in range(40):
+        child = os.posix_spawn(sys.argv[1], ["true"], os.environ)
+        assert os.waitpid(child, 0)[1] == 0
+""", guest / "true")
     run("--bind", backing, guest, "--unshare-user", "--uid", 2734, "--gid", 2734,
         "--", sys.executable, "-c", """
 import ctypes, errno, os, socket, sys
@@ -223,6 +244,46 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
                    status=1, pass_fds=(fd,)) == ""
     finally:
         os.close(fd)
+
+
+def proc_names():
+    run("--unshare-pid", "--proc", "/proc", "--", sys.executable, "-c", """
+import os
+proc = os.open("/proc", os.O_RDONLY | os.O_DIRECTORY)
+exe = os.readlink("/proc/self/exe")
+assert os.getpid() == 1
+assert os.readlink("self", dir_fd=proc) == "1"
+assert os.readlink("/proc/./thread-self") == "1/task/1"
+for prefix in ("/proc/1", "//proc/./1", "/proc/thread-self", "1", "self", "1/task/1"):
+    assert os.readlink(prefix + "/exe", dir_fd=proc) == exe
+    with os.fdopen(os.open(prefix + "/status", os.O_RDONLY, dir_fd=proc)) as f:
+        fields = dict(line.strip().split(":", 1) for line in f if ":" in line)
+    assert fields["Pid"].strip() == "1" and fields["PPid"].strip() == "0"
+os.chdir("/proc")
+assert os.readlink("./1/exe") == exe
+""")
+
+
+def compat_fds():
+    # Neither launcher nor command should hold the compatibility-only
+    # descriptors open. Check EOF while the command is still running.
+    flags = ("--seccomp", "--add-seccomp-fd", "--add-seccomp-fd", "--userns-fd")
+    inputs = [os.pipe() for _ in flags]
+    args = [arg for flag, (_, fd) in zip(flags, inputs) for arg in (flag, str(fd))]
+    with subprocess.Popen([KLEE, "--bind", "/", "/", *args, "--", "/bin/sleep", "30"],
+                          pass_fds=[fd for _, fd in inputs]) as job:
+        for _, fd in inputs:
+            os.close(fd)
+        try:
+            for fd, _ in inputs:
+                assert select.select([fd], [], [], 2)[0]
+                assert os.read(fd, 1) == b""
+            assert job.poll() is None
+        finally:
+            for fd, _ in inputs:
+                os.close(fd)
+            job.terminate()
+            job.wait(timeout=5)
 
 
 def monitoring(tmp):
@@ -269,4 +330,6 @@ with tempfile.TemporaryDirectory(prefix="klee-audit-test.") as root:
     paths_and_exec(temp)
     cwd_and_exec_args(temp)
     syscall_arguments(temp)
+    proc_names()
+    compat_fds()
     monitoring(temp)

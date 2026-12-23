@@ -86,6 +86,13 @@ int klee_exit_open(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev)
                     on_upper = length >= 0 && (size_t)length < sizeof(path) &&
                                strcmp(path, proc->translated_path) == 0;
                 }
+                int source = klee_path_proc_fd(proc->translated_path, proc->real_pid,
+                                               proc->real_tgid);
+                if (source >= 0) {
+                    uint64_t source_mount;
+                    klee_fd_table_get_overlay(proc->fd_table, source, &source_mount, &on_upper);
+                    on_upper &= source_mount == mount->id;
+                }
                 klee_fd_table_set_overlay(proc->fd_table, fd, mount->id, on_upper);
             }
         }
@@ -224,17 +231,31 @@ int klee_exit_readlink(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev)
 {
     if (ev->retval <= 0)
         return 0;
-    const char *exe = klee_process_exe_at(proc, proc->resolved_guest);
-    if (!exe)
+    const char *path = proc->resolved_guest;
+    const char *target = klee_process_exe_at(proc, path);
+    KleePidMap *map = proc->sandbox ? proc->sandbox->pid_map : NULL;
+    char self[48];
+    if (map && (!strcmp(path, "/proc/self") || !strcmp(path, "/proc/thread-self"))) {
+        pid_t tgid = klee_pid_map_r2v(map, proc->real_tgid);
+        pid_t tid = klee_pid_map_r2v(map, proc->real_pid);
+        if (!tgid || !tid)
+            return 0;
+        if (!strcmp(path, "/proc/self"))
+            snprintf(self, sizeof(self), "%d", tgid);
+        else
+            snprintf(self, sizeof(self), "%d/task/%d", tgid, tid);
+        target = self;
+    }
+    if (!target)
         return 0;
 
     int buf_arg = ev->syscall_nr == KLEE_SYS_readlink ? 1 : 2;
     void *buf = (void *)(uintptr_t)ev->args[buf_arg];
-    size_t len = strlen(exe);
+    size_t len = strlen(target);
     size_t buf_size = (size_t)ev->args[buf_arg + 1];
     if (len > buf_size)
         len = buf_size;
-    if (klee_write_mem(ic, ev->pid, buf, exe, len) < 0)
+    if (klee_write_mem(ic, ev->pid, buf, target, len) < 0)
         return 0;
     ev->retval = (long)len;
     return 1;
@@ -255,7 +276,7 @@ int klee_exit_chdir(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev)
             if (n > 0 && n < (ssize_t)sizeof(host)) {
                 host[n] = '\0';
                 klee_mount_table_host_to_guest(proc->sandbox->mount_table, host,
-                                                proc->vcwd, PATH_MAX);
+                                                proc->vcwd, PATH_MAX, true);
             }
         } else {
             snprintf(proc->vcwd, PATH_MAX, "%s", proc->resolved_guest);
@@ -748,150 +769,80 @@ int klee_exit_prctl(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev)
     return 0;
 }
 
+/* ==================== Unix socket peer credentials ==================== */
+
+/* SO_PEERCRED and SCM_CREDENTIALS describe the same peer in the receiver's
+ * view. PID translation is independent of UID/GID emulation, including for
+ * processes that keep host IDs for D-Bus authentication. A short option or
+ * truncated control message may contain only a prefix of struct ucred. */
+static void rewrite_peer_credentials(const KleeProcess *proc, KleeInterceptor *ic,
+                                      uint64_t dest, const void *data, size_t size)
+{
+    struct ucred cred = {0};
+    if (size < sizeof(cred.pid))
+        return;
+    if (size > sizeof(cred))
+        size = sizeof(cred);
+    memcpy(&cred, data, size);
+
+    const KleeSandbox *sb = proc->sandbox;
+    if (sb->unshare_pid && sb->pid_map && cred.pid > 0)
+        cred.pid = klee_pid_map_r2v(sb->pid_map, cred.pid); /* unknown peer is 0 */
+    if (sb->unshare_user && proc->id_state && !proc->skip_uid_virt) {
+        if (size >= offsetof(struct ucred, uid) + sizeof(cred.uid) && cred.uid == getuid())
+            cred.uid = proc->id_state->euid;
+        if (size >= offsetof(struct ucred, gid) + sizeof(cred.gid) && cred.gid == getgid())
+            cred.gid = proc->id_state->egid;
+    }
+    if (memcmp(data, &cred, size) != 0) {
+        int rc = klee_write_mem(ic, proc->real_pid, (void *)(uintptr_t)dest, &cred, size);
+        if (rc < 0)
+            KLEE_DEBUG("failed to write peer credentials: %d", rc);
+    }
+}
+
 int klee_exit_getsockopt(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev)
 {
-    if (ev->retval < 0)
-        return 0;
-    if (!proc->sandbox || !proc->sandbox->unshare_user || !proc->id_state)
-        return 0;
-    /* Processes with skip_uid_virt expect real UID/GID everywhere.
-     * Rewriting SO_PEERCRED to virtual values would cause mismatches. */
-    if (proc->skip_uid_virt)
+    if (ev->retval < 0 || !proc->sandbox ||
+        (int)ev->args[1] != SOL_SOCKET || (int)ev->args[2] != SO_PEERCRED)
         return 0;
 
-    int level = (int)ev->args[1];
-    int optname = (int)ev->args[2];
-
-    /* Rewrite SO_PEERCRED */
-    if (level == SOL_SOCKET && optname == SO_PEERCRED) {
-        struct ucred cred = {0};
-        void *optval = (void *)(uintptr_t)ev->args[3];
-        socklen_t size;
-        if (klee_read_mem(ic, ev->pid, &size, (void *)(uintptr_t)ev->args[4],
-                           sizeof(size)) < 0 || size == 0)
-            return 0;
-        if (size > sizeof(cred))
-            size = sizeof(cred);
-        if (klee_read_mem(ic, ev->pid, &cred, optval, size) < 0)
-            return 0;
-
-        /* Translate PID and UID/GID */
-        if (proc->sandbox->unshare_pid && proc->sandbox->pid_map) {
-            pid_t vpid = klee_pid_map_r2v(proc->sandbox->pid_map, cred.pid);
-            if (vpid > 0) {
-                cred.pid = vpid;
-            } else if (cred.pid > 0) {
-                /* Peer PID not in our namespace map — this peer is outside
-                 * the sandbox.  Present as 0 (unknown) rather than leaking
-                 * the real host PID to the guest. */
-                KLEE_TRACE("getsockopt SO_PEERCRED: peer pid=%d not in "
-                           "namespace, presenting as 0", cred.pid);
-                cred.pid = 0;
-            }
-        }
-
-        uid_t real_uid = getuid();
-        gid_t real_gid = getgid();
-        if (cred.uid == real_uid)
-            cred.uid = proc->id_state->euid;
-        if (cred.gid == real_gid)
-            cred.gid = proc->id_state->egid;
-
-        ic->write_mem(ic, ev->pid, optval, &cred, size);
-    }
+    unsigned char data[sizeof(struct ucred)];
+    socklen_t size;
+    if (klee_read_mem(ic, ev->pid, &size, (void *)(uintptr_t)ev->args[4],
+                      sizeof(size)) < 0 || !size)
+        return 0;
+    if (size > sizeof(data))
+        size = sizeof(data);
+    if (klee_read_mem(ic, ev->pid, data, (void *)(uintptr_t)ev->args[3], size) == 0)
+        rewrite_peer_credentials(proc, ic, ev->args[3], data, size);
     return 0;
 }
 
-/* ==================== recvmsg SCM_CREDENTIALS Translation ==================== */
-
-/*
- * Intercept recvmsg() exit to fix received SCM_CREDENTIALS.
- *
- * When klee virtualizes UID/GID (unshare_user), the kernel fills
- * SCM_CREDENTIALS with the sender's REAL pid/uid/gid.  If the sender
- * is another klee-traced process with UID virtualization, the receiver
- * sees the real UID (e.g. 0) instead of the virtual UID (e.g. 1000).
- *
- * This breaks D-Bus EXTERNAL authentication: the D-Bus server compares
- * the AUTH EXTERNAL uid (virtual, from getuid()) against the credentials
- * from SCM_CREDENTIALS (real, from kernel).  By translating the received
- * credentials to match the virtual UID, D-Bus auth succeeds.
- */
 int klee_exit_recvmsg(KleeProcess *proc, KleeInterceptor *ic, KleeEvent *ev)
 {
-    if (ev->retval < 0)
-        return 0;
-    if (!proc->id_state || !proc->sandbox)
-        return 0;
-    /* Processes with skip_uid_virt expect real UID/GID everywhere.
-     * Rewriting SCM_CREDENTIALS to virtual values would break them. */
-    if (proc->skip_uid_virt)
+    if (ev->retval < 0 || !proc->sandbox || !ev->args[1] ||
+        (!proc->sandbox->unshare_pid && !proc->sandbox->unshare_user))
         return 0;
 
-    /* recvmsg(int sockfd, struct msghdr *msg, int flags) */
-    if (!ev->args[1])
-        return 0;
-
-    uint64_t ctrl_addr = 0;
-    size_t ctrllen = 0;
-    if (klee_abi_read_msg_control(ic, ev->pid, proc->abi, ev->args[1],
-                                  &ctrl_addr, &ctrllen) < 0)
-        return 0;
-    if (!ctrl_addr || ctrllen == 0 || ctrllen > 4096)
-        return 0;
-
+    uint64_t ctrl_addr;
+    size_t ctrllen;
     uint8_t ctrl_buf[4096];
-    int rc = klee_read_mem(ic, ev->pid, ctrl_buf,
-                           (const void *)(uintptr_t)ctrl_addr, ctrllen);
-    if (rc < 0)
+    if (klee_abi_read_msg_control(ic, ev->pid, proc->abi, ev->args[1],
+                                  &ctrl_addr, &ctrllen) < 0 ||
+        !ctrl_addr || !ctrllen || ctrllen > sizeof(ctrl_buf))
         return 0;
-
-    bool modified = false;
-    uid_t real_uid = getuid();
-    gid_t real_gid = getgid();
+    if (klee_read_mem(ic, ev->pid, ctrl_buf,
+                      (const void *)(uintptr_t)ctrl_addr, ctrllen) < 0)
+        return 0;
 
     size_t off = 0, data_off, data_len;
     int level, type;
     while (klee_abi_cmsg_next(proc->abi, ctrl_buf, ctrllen, &off,
                               &level, &type, &data_off, &data_len)) {
-        if (level != SOL_SOCKET || type != SCM_CREDENTIALS ||
-            data_len < sizeof(struct ucred))
-            continue;
-        struct ucred cred;
-        memcpy(&cred, ctrl_buf + data_off, sizeof(cred));
-        if (cred.uid != real_uid && cred.gid != real_gid)
-            continue;
-
-        KLEE_TRACE("recvmsg SCM_CREDENTIALS: pid=%d uid=%d gid=%d -> "
-                   "uid=%d gid=%d",
-                   cred.pid, cred.uid, cred.gid,
-                   proc->id_state->euid, proc->id_state->egid);
-
-        if (cred.uid == real_uid)
-            cred.uid = proc->id_state->euid;
-        if (cred.gid == real_gid)
-            cred.gid = proc->id_state->egid;
-
-        /* Translate PID if PID namespace is active */
-        if (proc->sandbox->unshare_pid && proc->sandbox->pid_map) {
-            pid_t vpid = klee_pid_map_r2v(proc->sandbox->pid_map, cred.pid);
-            if (vpid > 0)
-                cred.pid = vpid;
-            else if (cred.pid > 0)
-                cred.pid = 0;
-        }
-
-        memcpy(ctrl_buf + data_off, &cred, sizeof(cred));
-        modified = true;
+        if (level == SOL_SOCKET && type == SCM_CREDENTIALS)
+            rewrite_peer_credentials(proc, ic, ctrl_addr + data_off,
+                                     ctrl_buf + data_off, data_len);
     }
-
-    if (!modified)
-        return 0;
-
-    rc = klee_write_mem(ic, ev->pid, (void *)(uintptr_t)ctrl_addr, ctrl_buf,
-                        ctrllen);
-    if (rc < 0)
-        KLEE_DEBUG("recvmsg: failed to write back SCM_CREDENTIALS: %d", rc);
-
     return 0;
 }

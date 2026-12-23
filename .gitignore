@@ -19,6 +19,7 @@ tests/test_user_ns
 tests/test_fd_table
 tests/test_filter32
 tests/test_process
+tests/test_ptrace_memory
 
 # Editor/IDE
 .claude/

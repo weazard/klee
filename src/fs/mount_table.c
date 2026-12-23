@@ -299,6 +299,18 @@ static int create_dev_mount(KleeMountTable *mt, const char *dest, mode_t perms)
     return chmod(shm, 01777) < 0 ? -errno : 0;
 }
 
+static int attach_overlay_alias(KleeMountTable *mt, const char *dest,
+                                KleeOverlayMount *overlay, const char *prefix)
+{
+    KleeMount *mount = klee_mount_table_resolve(mt, dest);
+    mount->overlay_prefix = klee_arena_strdup(mt->arena, prefix);
+    if (!mount->overlay_prefix)
+        return -ENOMEM;
+    mount->overlay = overlay;
+    klee_overlay_ref(overlay);
+    return 0;
+}
+
 static int apply_mount_op(KleeMountTable *mt, const KleeMountOp *op)
 {
     const char *dest = op->dest;
@@ -325,17 +337,11 @@ static int apply_mount_op(KleeMountTable *mt, const KleeMountOp *op)
             return -error;
         }
         {
-            int rc = add_config_mount(mt, op->type, source, dest, ro, op->perms);
+            int rc = add_config_mount(mt, op->type, source, dest,
+                                       ro || op->overlay_alias_readonly, op->perms);
             if (rc < 0 || !op->overlay_alias)
                 return rc;
-            KleeMount *mount = klee_mount_table_resolve(mt, dest);
-            mount->overlay_prefix = klee_arena_strdup(mt->arena, op->overlay_prefix);
-            if (!mount->overlay_prefix)
-                return -ENOMEM;
-            mount->overlay = op->overlay_alias;
-            mount->is_readonly |= op->overlay_alias_readonly;
-            klee_overlay_ref(mount->overlay);
-            return 0;
+            return attach_overlay_alias(mt, dest, op->overlay_alias, op->overlay_prefix);
         }
 
     case MOUNT_TMPFS:
@@ -559,13 +565,13 @@ typedef struct {
     char *guest;
     size_t size;
     size_t matched;
+    bool require_visible;
 } ReversePath;
 
-static void reverse_mount(const char *path, KleeMount *mount, void *data)
+static void reverse_source(const char *path, const KleeMount *mount, const char *src,
+                           ReversePath *rev)
 {
-    ReversePath *rev = data;
-    const char *src = mount->source;
-    if (!src || src[0] != '/' || mount->link_path)
+    if (!src || src[0] != '/')
         return;
     size_t len = strlen(src);
     if (len <= rev->matched || strncmp(rev->host, src, len) != 0 ||
@@ -579,19 +585,41 @@ static void reverse_mount(const char *path, KleeMount *mount, void *data)
                      *suffix && path[strlen(path) - 1] != '/' ? "/" : "", suffix);
     if (n < 0 || (size_t)n >= sizeof(candidate) || (size_t)n >= rev->size)
         return;
-    if (klee_mount_table_translate(rev->table, candidate, check, sizeof(check)) < 0 ||
-        strcmp(check, rev->host) != 0)
-        return;
+    if (mount->overlay && !rev->require_visible) {
+        if (klee_mount_table_resolve(rev->table, candidate) != mount)
+            return;
+    } else {
+        KleeOvAccess access = mount->overlay && src == mount->source ?
+                                KLEE_OV_READ : KLEE_OV_LOOKUP;
+        if (klee_mount_table_translate_access(rev->table, candidate, check,
+                                               sizeof(check), access) < 0 ||
+            strcmp(check, rev->host) != 0)
+            return;
+    }
     memcpy(rev->guest, candidate, (size_t)n + 1);
     rev->matched = len;
 }
 
+static void reverse_mount(const char *path, KleeMount *mount, void *data)
+{
+    if (mount->link_path)
+        return;
+    reverse_source(path, mount, mount->source, data);
+    /* An fd received through SCM_RIGHTS can name a lower file even
+     * after another process has copied it up. */
+    if (mount->overlay && !mount->overlay_prefix) {
+        for (int i = 0; i < mount->overlay->lower_count; i++)
+            reverse_source(path, mount, mount->overlay->lower_dirs[i], data);
+    }
+}
+
 int klee_mount_table_host_to_guest(const KleeMountTable *mt, const char *host_path,
-                                    char *guest, size_t size)
+                                    char *guest, size_t size, bool require_visible)
 {
     if (!mt || host_path[0] != '/')
         return -EINVAL;
-    ReversePath rev = {.table = mt, .host = host_path, .guest = guest, .size = size};
+    ReversePath rev = {.table = mt, .host = host_path, .guest = guest, .size = size,
+                       .require_visible = require_visible};
     klee_radix_walk(mt->tree, reverse_mount, &rev);
     if (rev.matched)
         return 0;
@@ -620,6 +648,47 @@ bool klee_mount_table_is_readonly(const KleeMountTable *mt,
     return mount && mount->is_readonly;
 }
 
+static void mark_subtree_readonly(RadixNode *node)
+{
+    if (node->mount)
+        node->mount->is_readonly = true;
+    for (RadixNode *child = node->children; child; child = child->sibling)
+        mark_subtree_readonly(child);
+}
+
+int klee_mount_table_readonly_subtree(KleeMountTable *mt, const char *guest)
+{
+    RadixNode *node = klee_radix_find_exact(mt->tree, guest);
+    if (!node || !node->mount) {
+        /* Split the inherited mount at this path without hiding submounts
+         * or losing the merged view of a directory inside an overlay. */
+        char host[PATH_MAX], prefix[PATH_MAX];
+        int rc = klee_mount_table_translate(mt, guest, host, sizeof(host));
+        if (rc < 0)
+            return rc;
+        struct stat st;
+        if (stat(host, &st) < 0)
+            return -errno;
+        KleeOverlayMount *overlay = klee_mount_table_overlay_at(mt, guest);
+        if (overlay) {
+            rc = klee_mount_table_overlay_relative(mt, guest, prefix, sizeof(prefix));
+            if (rc < 0)
+                return rc;
+        }
+        rc = klee_mount_table_add(mt, MOUNT_BIND_RO, host, guest, true, st.st_mode & 07777);
+        if (rc < 0)
+            return rc;
+        if (overlay) {
+            rc = attach_overlay_alias(mt, guest, overlay, prefix);
+            if (rc < 0)
+                return rc;
+        }
+        node = klee_radix_find_exact(mt->tree, guest);
+    }
+    mark_subtree_readonly(node);
+    return 0;
+}
+
 void klee_mount_table_set_root(KleeMountTable *mt, const char *root)
 {
     if (mt && root)
@@ -642,93 +711,6 @@ int klee_mount_table_gen_mountinfo(const KleeMountTable *mt,
 }
 
 /*
- * Create host-side mirrors for mounts under /run/host.
- *
- * Pressure-vessel's runtime overlay contains host-side symlinks that
- * point to guest paths like /run/host/usr/lib/...  Since klee uses
- * ptrace-based path translation, the kernel follows these symlinks on
- * the host filesystem directly.  Without matching host-side paths the
- * symlinks dangle and libraries fail to load.
- *
- * For bind mounts:  mkdir -p <dest>   (or symlink source if trivial)
- * For symlinks:     ln -sfn <source> <dest>
- */
-static void mirror_run_host_mount(const char *path, KleeMount *mount, void *ctx)
-{
-    (void)ctx;
-
-    /* Only care about mounts under /run/host */
-    if (strncmp(path, "/run/host", 9) != 0)
-        return;
-    /* Must be exactly /run/host or /run/host/... */
-    if (path[9] != '\0' && path[9] != '/')
-        return;
-
-    struct stat st;
-
-    if (mount->type == MOUNT_SYMLINK) {
-        /* Create parent directory, then symlink */
-        char parent[PATH_MAX];
-        snprintf(parent, sizeof(parent), "%s", path);
-        char *slash = strrchr(parent, '/');
-        if (slash && slash != parent) {
-            *slash = '\0';
-            /* mkdir -p parent (simple one-level since /run/host exists) */
-            if (stat(parent, &st) < 0)
-                mkdir(parent, 0755);
-        }
-        /* Don't overwrite existing non-symlink entries */
-        if (lstat(path, &st) == 0 && !S_ISLNK(st.st_mode))
-            return;
-        /* Create or update the symlink */
-        unlink(path);
-        if (symlink(mount->source, path) == 0)
-            KLEE_DEBUG("host mirror: symlink %s -> %s", path, mount->source);
-    } else if (mount->type == MOUNT_BIND_RW || mount->type == MOUNT_BIND_RO ||
-               mount->type == MOUNT_BIND_TRY || mount->type == MOUNT_BIND_RO_TRY) {
-        /* For bind mounts, create a host-side symlink to the source path
-         * so the kernel can follow /run/host/... references */
-        if (lstat(path, &st) == 0)
-            return;  /* already exists, don't touch */
-        char parent[PATH_MAX];
-        snprintf(parent, sizeof(parent), "%s", path);
-        char *slash = strrchr(parent, '/');
-        if (slash && slash != parent) {
-            *slash = '\0';
-            if (stat(parent, &st) < 0)
-                mkdir(parent, 0755);
-        }
-        if (symlink(mount->source, path) == 0)
-            KLEE_DEBUG("host mirror: symlink %s -> %s", path, mount->source);
-    }
-}
-
-void klee_mount_table_create_host_mirrors(const KleeMountTable *mt)
-{
-    if (!mt)
-        return;
-
-    /* Only act if there are mounts under /run/host */
-    RadixNode *probe = klee_radix_find_exact(mt->tree, "/run/host");
-    if (!probe)
-        return;
-
-    /* Ensure /run/host directory exists.
-     * /run is typically root-owned; if we can't create /run/host,
-     * log a warning so the admin can pre-create it:
-     *   mkdir -p /run/host && chmod 1777 /run/host */
-    struct stat st;
-    if (stat("/run/host", &st) < 0) {
-        if (mkdir("/run/host", 0777) < 0 && errno != EEXIST) {
-            KLEE_WARN("cannot create /run/host (run: mkdir -p /run/host && chmod 1777 /run/host)");
-            return;
-        }
-    }
-
-    klee_radix_walk(mt->tree, mirror_run_host_mount, NULL);
-}
-
-/*
  * Apply pressure-vessel overrides as explicit mount entries.
  *
  * In a real bwrap container, pressure-vessel uses overlayfs to merge the
@@ -737,8 +719,10 @@ void klee_mount_table_create_host_mirrors(const KleeMountTable *mt)
  * for each file.  These entries are more specific than the general /usr
  * bind mount, so they take precedence in the radix tree.
  *
- * Override symlinks (e.g. libdl.so.2 -> /run/host/usr/lib/...)  become
- * MOUNT_SYMLINK entries; regular files become MOUNT_BIND_RO entries.
+ * Override symlinks (e.g. libdl.so.2 -> /run/host/usr/lib/...) become
+ * MOUNT_SYMLINK entries. The guest path resolver follows these links
+ * through this table so simultaneous sessions can have different
+ * /run/host mounts without creating any links on the host.
  */
 static void scan_overrides_dir(KleeMountTable *mt,
                                 const char *host_dir,

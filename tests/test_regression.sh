@@ -1070,6 +1070,13 @@ if command -v python3 >/dev/null 2>&1; then
     else
         fail "process and syscall bookkeeping (got: $out)"
     fi
+    for check in file_views peer_credentials; do
+        if out=$(python3 "tests/test_${check}.py" "$KLEE" 2>&1); then
+            pass "$check"
+        else
+            fail "$check (got: $out)"
+        fi
+    done
 fi
 
 echo ""

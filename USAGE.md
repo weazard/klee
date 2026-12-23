@@ -1,13 +1,13 @@
 # Klee Usage Guide
 
-Klee is a userspace bubblewrap (bwrap) translation layer. It provides
-bwrap-compatible sandboxing without requiring kernel namespace support,
-making it possible to run Steam, Flatpak, and pressure-vessel inside
-Docker containers or other restricted environments that lack
-`CAP_SYS_ADMIN` or unprivileged user namespaces.
+Klee translates bubblewrap (bwrap) commands for trusted workflows. It
+lets launchers such as Steam, Flatpak and pressure-vessel run in Linux
+containers without `CAP_SYS_ADMIN` or unprivileged user namespaces.
 
-Klee intercepts syscalls with ptrace and uses a seccomp BPF pre-filter
-to reduce stops. It simulates namespace behavior in userspace.
+**Klee provides no security boundary.** Run only software you trust with
+the host account's files and privileges. Klee uses ptrace to translate
+system calls and a seccomp BPF pre-filter to reduce the number of stops.
+Some launcher options are accepted solely for compatibility.
 
 ## Building
 
@@ -21,7 +21,8 @@ to reduce stops. It simulates namespace behavior in userspace.
 
 - **libfuse3** -- enables FUSE-based `/proc` overlay for full mountinfo
   synthesis. Detected automatically via `pkg-config`.
-- **slirp4netns** -- enables `--unshare-net` network isolation.
+- **slirp4netns** adds connectivity for `--unshare-net`. Klee does
+  not create an isolated network namespace.
 
 ### Build Commands
 
@@ -50,8 +51,7 @@ The build system automatically detects available features:
 
 ## Quick Start
 
-Klee is a drop-in replacement for `bwrap`. Use the same command-line
-arguments:
+Pass bwrap command-line arguments directly to Klee.
 
 ```sh
 # Basic sandbox with root bind mount
@@ -60,7 +60,7 @@ klee --bind / / -- /usr/bin/id
 # Read-only root with writable /tmp
 klee --ro-bind / / --tmpfs /tmp -- /bin/sh
 
-# Full namespace isolation (like pressure-vessel)
+# Simulate the namespaces used by pressure-vessel
 klee --unshare-all --share-net \
      --ro-bind / / --tmpfs /tmp --proc /proc --dev /dev \
      --uid 0 --gid 0 --hostname sandbox \
@@ -74,36 +74,35 @@ klee [OPTIONS...] [--] COMMAND [ARGS...]
 ```
 
 The `--` separator between options and the command is optional. Options
-are processed left-to-right; mount operations are applied in the order
-specified.
+and mount operations are processed from left to right.
 
 ### Mount Options
 
-| Option                       | Arguments      | Description                                         |
-|------------------------------|----------------|-----------------------------------------------------|
-| `--bind SRC DEST`            | 2              | Bind mount SRC to DEST (read-write)                 |
-| `--bind-try SRC DEST`        | 2              | Bind mount, ignore if SRC doesn't exist             |
-| `--ro-bind SRC DEST`         | 2              | Read-only bind mount                                |
-| `--ro-bind-try SRC DEST`     | 2              | Read-only bind mount, ignore if SRC doesn't exist   |
-| `--dev-bind SRC DEST`        | 2              | Bind mount with device access                       |
-| `--dev-bind-try SRC DEST`    | 2              | Device bind mount, ignore if SRC doesn't exist      |
-| `--tmpfs DEST`               | 1              | Mount a tmpfs at DEST                               |
-| `--proc DEST`                | 1              | Mount procfs at DEST                                |
-| `--dev DEST`                 | 1              | Mount devfs at DEST                                 |
-| `--dir DEST`                 | 1              | Create an empty directory at DEST                   |
-| `--symlink SRC DEST`         | 2              | Create symlink DEST pointing to SRC                 |
-| `--file FD DEST`             | 2              | Copy contents of file descriptor FD to DEST         |
-| `--bind-data FD DEST`        | 2              | Copy FD data to DEST and bind mount it              |
-| `--ro-bind-data FD DEST`     | 2              | Copy FD data to DEST and read-only bind mount it    |
-| `--bind-fd FD DEST`          | 2              | Bind mount from file descriptor FD to DEST          |
-| `--ro-bind-fd FD DEST`       | 2              | Read-only bind mount from file descriptor FD        |
-| `--mqueue DEST`              | 1              | Mount a POSIX message queue at DEST                 |
-| `--ro-overlay DEST`          | 1              | Mount read-only overlay at DEST                     |
-| `--remount-ro DEST`          | 1              | Remount an existing mount at DEST as read-only      |
-| `--chmod OCTAL DEST`         | 2              | Set permissions on an existing mount                 |
-| `--overlay-src PATH`         | 1              | Add an overlay source layer (stacks)                |
-| `--overlay RW WORK DEST`     | 3              | Mount a writable overlay with a persistent upper    |
-| `--tmp-overlay DEST`         | 1              | Mount a writable overlay with a temporary upper     |
+| Option                    | Arguments | Description                                           |
+|---------------------------|-----------|-------------------------------------------------------|
+| `--bind SRC DEST`         | 2         | Bind mount SRC to DEST (read-write)                   |
+| `--bind-try SRC DEST`     | 2         | Bind mount, ignore if SRC doesn't exist               |
+| `--ro-bind SRC DEST`      | 2         | Read-only bind mount                                  |
+| `--ro-bind-try SRC DEST`  | 2         | Read-only bind mount, ignore if SRC doesn't exist     |
+| `--dev-bind SRC DEST`     | 2         | Bind mount with device access                         |
+| `--dev-bind-try SRC DEST` | 2         | Device bind mount, ignore if SRC doesn't exist        |
+| `--tmpfs DEST`            | 1         | Create a private temporary directory at DEST          |
+| `--proc DEST`             | 1         | Mount procfs at DEST                                  |
+| `--dev DEST`              | 1         | Mount devfs at DEST                                   |
+| `--dir DEST`              | 1         | Create missing directories and keep existing contents |
+| `--symlink SRC DEST`      | 2         | Create symlink DEST pointing to SRC                   |
+| `--file FD DEST`          | 2         | Copy contents of file descriptor FD to DEST           |
+| `--bind-data FD DEST`     | 2         | Copy FD data to DEST and bind mount it                |
+| `--ro-bind-data FD DEST`  | 2         | Copy FD data to DEST and read-only bind mount it      |
+| `--bind-fd FD DEST`       | 2         | Bind mount from file descriptor FD to DEST            |
+| `--ro-bind-fd FD DEST`    | 2         | Read-only bind mount from file descriptor FD          |
+| `--mqueue DEST`           | 1         | Provide a temporary directory at DEST                 |
+| `--ro-overlay DEST`       | 1         | Mount read-only overlay at DEST                       |
+| `--remount-ro DEST`       | 1         | Remount an existing mount at DEST as read-only        |
+| `--chmod OCTAL DEST`      | 2         | Set permissions on an existing mount                  |
+| `--overlay-src PATH`      | 1         | Add an overlay source layer (stacks)                  |
+| `--overlay RW WORK DEST`  | 3         | Mount a writable overlay with a persistent upper      |
+| `--tmp-overlay DEST`      | 1         | Mount a writable overlay with a temporary upper       |
 
 Klee keeps deletion records and interrupted name operations in the reserved
 `RW/.klee-overlay` directory. Keep that directory with the upper when backing
@@ -122,90 +121,97 @@ Applications still need to sync their own file writes.
 
 These affect the next mount operation only:
 
-| Option             | Arguments | Description                                |
-|--------------------|-----------|--------------------------------------------|
-| `--perms OCTAL`    | 1         | Set permissions for next --dir/--file/etc.  |
-| `--size BYTES`     | 1         | Set size limit for next --tmpfs             |
+| Option          | Arguments | Description                                      |
+|-----------------|-----------|--------------------------------------------------|
+| `--perms OCTAL` | 1         | Set permissions for next --dir/--file/etc.       |
+| `--size BYTES`  | 1         | Accepted for compatibility. No quota is enforced |
 
 ### Namespace Options
 
-| Option              | Description                                            |
-|---------------------|--------------------------------------------------------|
-| `--unshare-user`    | Simulate a user namespace                              |
-| `--unshare-pid`     | Simulate a PID namespace (processes see virtual PIDs)  |
-| `--unshare-ipc`     | Simulate an IPC namespace (virtual IPC keys)           |
-| `--unshare-uts`     | Simulate a UTS namespace (virtual hostname)            |
-| `--unshare-net`     | Simulate a network namespace (via slirp4netns)         |
-| `--unshare-cgroup`  | Simulate a cgroup namespace                            |
-| `--unshare-all`     | Enable all of the above                                |
-| `--share-net`       | Undo `--unshare-net` (keep host networking)            |
+| Option             | Description                                           |
+|--------------------|-------------------------------------------------------|
+| `--unshare-user`   | Simulate a user namespace                             |
+| `--unshare-pid`    | Simulate a PID namespace (processes see virtual PIDs) |
+| `--unshare-ipc`    | Simulate an IPC namespace (virtual IPC keys)          |
+| `--unshare-uts`    | Simulate a UTS namespace (virtual hostname)           |
+| `--unshare-net`    | Request connectivity via slirp4netns                  |
+| `--unshare-cgroup` | Accepted without changing cgroups                     |
+| `--unshare-all`    | Enable all supported namespace simulations            |
+| `--share-net`      | Undo `--unshare-net` (keep host networking)           |
 
 ### Identity Options
 
-| Option              | Arguments | Description                              |
-|---------------------|-----------|------------------------------------------|
-| `--uid UID`         | 1         | Set virtual UID inside sandbox           |
-| `--gid GID`         | 1         | Set virtual GID inside sandbox           |
-| `--hostname NAME`   | 1         | Set virtual hostname (requires --unshare-uts) |
+| Option            | Arguments | Description                                   |
+|-------------------|-----------|-----------------------------------------------|
+| `--uid UID`       | 1         | Set virtual UID with `--unshare-user`         |
+| `--gid GID`       | 1         | Set virtual GID with `--unshare-user`         |
+| `--hostname NAME` | 1         | Set virtual hostname (requires --unshare-uts) |
 
 ### Process Options
 
-| Option              | Arguments | Description                                    |
-|---------------------|-----------|------------------------------------------------|
-| `--chdir DIR`       | 1         | Change working directory inside sandbox        |
-| `--setenv VAR VAL`  | 2         | Set environment variable                       |
-| `--unsetenv VAR`    | 1         | Unset environment variable                     |
-| `--clearenv`        | 0         | Clear all environment variables                |
-| `--new-session`     | 0         | Create a new terminal session (setsid)         |
-| `--die-with-parent` | 0         | Kill sandbox when parent process exits         |
-| `--as-pid-1`        | 0         | Run command as PID 1 inside sandbox            |
-| `--argv0 VALUE`     | 1         | Set argv[0] of the child command               |
-| `--level-prefix`    | 0         | Add log level prefix to output                 |
-| `--exec-label LABEL`| 1         | Set SELinux exec label                         |
-| `--file-label LABEL`| 1         | Set SELinux file label                         |
+| Option               | Arguments | Description                                      |
+|----------------------|-----------|--------------------------------------------------|
+| `--chdir DIR`        | 1         | Change working directory inside sandbox          |
+| `--setenv VAR VAL`   | 2         | Set environment variable                         |
+| `--unsetenv VAR`     | 1         | Unset environment variable                       |
+| `--clearenv`         | 0         | Clear all environment variables                  |
+| `--new-session`      | 0         | Create a new terminal session (setsid)           |
+| `--die-with-parent`  | 0         | Kill sandbox when parent process exits           |
+| `--as-pid-1`         | 0         | Accepted. `--unshare-pid` controls virtual PID 1 |
+| `--argv0 VALUE`      | 1         | Set argv[0] of the child command                 |
+| `--level-prefix`     | 0         | Accepted without changing log output             |
+| `--exec-label LABEL` | 1         | Accepted without setting a label                 |
+| `--file-label LABEL` | 1         | Accepted without setting a label                 |
 
 ### File Descriptor Options
 
-| Option                | Arguments | Description                                 |
-|-----------------------|-----------|---------------------------------------------|
-| `--info-fd FD`        | 1         | Write `{ "child-pid": N }` JSON to FD      |
-| `--json-status-fd FD` | 1         | Write JSON status updates to FD             |
-| `--sync-fd FD`        | 1         | Close FD when the sandbox exits     |
-| `--block-fd FD`       | 1         | Block startup until data or EOF arrives            |
-| `--seccomp FD`        | 1         | Apply child seccomp filter from FD          |
-| `--add-seccomp-fd FD` | 1         | Add additional seccomp filter from FD       |
-| `--lock-file PATH`    | 1         | Hold a lock on PATH while running           |
-| `--args FD`           | 1         | Read NUL-separated arguments from FD        |
+| Option                | Arguments | Description                             |
+|-----------------------|-----------|-----------------------------------------|
+| `--info-fd FD`        | 1         | Write `{ "child-pid": N }` JSON to FD   |
+| `--json-status-fd FD` | 1         | Write JSON status updates to FD         |
+| `--sync-fd FD`        | 1         | Close FD when the sandbox exits         |
+| `--block-fd FD`       | 1         | Block startup until data or EOF arrives |
+| `--seccomp FD`        | 1         | Accepted without installing the filter  |
+| `--add-seccomp-fd FD` | 1         | Accepted without installing the filter  |
+| `--lock-file PATH`    | 1         | Hold a lock on PATH while running       |
+| `--args FD`           | 1         | Read NUL-separated arguments from FD    |
 
 ### Capability Options
 
-| Option           | Arguments | Description           |
-|------------------|-----------|-----------------------|
-| `--cap-add CAP`  | 1         | Add named capability  |
-| `--cap-drop CAP` | 1         | Drop named capability |
+| Option           | Arguments | Description                            |
+|------------------|-----------|----------------------------------------|
+| `--cap-add CAP`  | 1         | Accepted without adding capabilities   |
+| `--cap-drop CAP` | 1         | Accepted without dropping capabilities |
 
-### Namespace FD Options
+### Namespace and Compatibility Options
 
-| Option                     | Arguments | Description                              |
-|----------------------------|-----------|------------------------------------------|
-| `--userns FD` / `--userns-fd FD`   | 1  | Join existing user namespace from FD     |
-| `--userns2 FD` / `--userns2-fd FD` | 1  | Switch to user namespace after setup     |
-| `--pidns FD` / `--pidns-fd FD`     | 1  | Join existing PID namespace from FD      |
-| `--userns-block-fd FD`             | 1  | Block on FD before setting up user ns    |
-| `--disable-userns`                 | 0  | Disable further user namespace creation  |
-| `--assert-userns-disabled`         | 0  | Fail if user namespaces are not disabled |
-| `--not-a-security-boundary`        | 0  | Do not fail hard on sandbox setup errors (bwrap 0.12) |
+| Option                             | Arguments | Description                                |
+|------------------------------------|-----------|--------------------------------------------|
+| `--userns FD` / `--userns-fd FD`   | 1         | Accepted without joining a namespace       |
+| `--userns2 FD` / `--userns2-fd FD` | 1         | Accepted without switching namespaces      |
+| `--pidns FD` / `--pidns-fd FD`     | 1         | Accepted without joining a namespace       |
+| `--userns-block-fd FD`             | 1         | Accepted without waiting on the FD         |
+| `--disable-userns`                 | 0         | Accepted without disabling user namespaces |
+| `--assert-userns-disabled`         | 0         | Accepted without checking the assertion    |
+| `--not-a-security-boundary`        | 0         | Continue after a mount population error    |
+
+The top-level launcher closes seccomp and namespace input descriptors
+after mount setup. Descriptors shared with a monitoring option follow
+that option's lifetime. Klee does not load filters from these inputs.
+Filters installed by the application itself still run. A successful
+launch with `--assert-userns-disabled` says nothing about whether the
+kernel permits new user namespaces.
 
 ## Environment Variables
 
-| Variable                 | Values                                    | Description                                                        |
-|--------------------------|-------------------------------------------|--------------------------------------------------------------------|
-| `KLEE_LOG`               | `error`, `warn`, `info`, `debug`, `trace` | Set log verbosity level                                            |
-| `KLEE_FILE_LOG`          | `off`, `error`, `warn`, `info`, `debug`, `trace` | Enable capped per-session file logs |
-| `KLEE_LOG_DIR`           | directory                                 | Set the session log directory and enable file logging at `warn` by default |
-| `KLEE_EXEC_SHIM`         | `0`                                       | Never stage copies of sandbox binaries; start them through `ld.so` |
-| `KLEE_EXEC_DIR`          | directory                                 | Where staged copies live (default `$TMPDIR`, `/tmp`, `/var/tmp`)   |
-| `KLEE_EXEC_COPY_MAX_MB`  | number                                    | Binaries larger than this run through `ld.so` (default 512, 0 = none) |
+| Variable                | Values                                           | Description                                                                |
+|-------------------------|--------------------------------------------------|----------------------------------------------------------------------------|
+| `KLEE_LOG`              | `error`, `warn`, `info`, `debug`, `trace`        | Set log verbosity level                                                    |
+| `KLEE_FILE_LOG`         | `off`, `error`, `warn`, `info`, `debug`, `trace` | Enable capped per-session file logs                                        |
+| `KLEE_LOG_DIR`          | directory                                        | Set the session log directory and enable file logging at `warn` by default |
+| `KLEE_EXEC_SHIM`        | `0`                                              | Use `ld.so` instead of staging copies of sandbox binaries                  |
+| `KLEE_EXEC_DIR`         | directory                                        | Where staged copies live (default `$TMPDIR`, `/tmp`, `/var/tmp`)           |
+| `KLEE_EXEC_COPY_MAX_MB` | number                                           | Binaries larger than this run through `ld.so` (default 512, 0 = none)      |
 
 The default stderr log level is `warn`. Set `KLEE_LOG=debug` for detailed
 operation tracing or `KLEE_LOG=trace` for syscall-level output. Setting
@@ -225,11 +231,16 @@ BPF pre-filter. The filter requests ptrace stops for translated syscalls.
 If the filter is unavailable, the supervisor requests syscall stops
 with `PTRACE_SYSCALL`. It sets up descendants from fork and clone events,
 uses `PTRACE_LISTEN` for job-control stops, and reports the original
-command's exit status. The supervisor owns the tracees for the session
-and ends the session when the original command's thread group exits.
+command's exit status. The session ends when the original command's
+thread group exits. Remaining background jobs die with Klee, including
+when PID emulation is off.
 
 The supervisor reads and writes tracee memory with `process_vm_readv`
-and `process_vm_writev`, with ptrace word access as a fallback. It
+and `process_vm_writev`. The fallback uses ptrace for word transfers
+and `/proc/<tid>/mem` for writes shorter than a word. Klee reserves
+anonymous memory in the tracee with `mmap` for translated arguments.
+Each thread gets separate storage, which Klee reuses after that thread
+exits. This leaves application stacks and guard pages alone. Klee
 restores rewritten argument registers at syscall exit.
 
 ### Filesystem Virtualization
@@ -260,7 +271,7 @@ a different file at that path -- every Conty or Steam-runtime style
 rootfs does -- the host's loader would be paired with the sandbox's
 libraries.
 
-Klee handles this without changing how the process looks:
+Klee uses the following loader strategy.
 
 1. The binary is copied once per session into a private directory, with
    its `PT_INTERP` string rewritten to a short symlink
@@ -293,7 +304,7 @@ syscall table and registers. klee's seccomp filter traps both ABIs, the
 backend decodes each stop in the ABI it was taken in and maps i386
 numbers onto the x86_64 handlers, `socketcall(2)` and `ipc(2)` are split
 into the calls they carry, and handlers that read or write user structures
-(`stat64`, `msghdr`, `sock_fprog`, argv pointers) use the 32-bit layouts.
+(`stat64`, `msghdr`, argv pointers) use the 32-bit layouts.
 x32 is not supported.
 
 ### Threads
@@ -301,20 +312,16 @@ x32 is not supported.
 Clones created with `CLONE_FS` and `CLONE_FILES` share the virtual working
 directory and fd table with their creator, as in the kernel, so a `chdir()`
 in one thread is seen by the others and a directory fd opened by one thread
-works in another; `unshare(2)` splits them again.
+works in another. `unshare(2)` splits them again.
 
 ### Namespace Simulation
 
-- **PID namespace**: the first process is PID 1 and its parent reads as
-  0; every other process keeps its host PID number. That keeps the ids the
-  kernel writes where klee cannot intervene (`fork()` return values,
-  `CLONE_CHILD_SETTID`, `SIGCHLD` and `SO_PEERCRED`, the thread ids glibc
-  uses for PI and robust futexes) consistent with what `getpid()` and
-  `gettid()` report. Containment is done by lookup: `kill`, `tgkill`,
-  `pidfd_open`, `sched_*`, `setpriority`, `prlimit`, `process_vm_*`,
-  `kcmp` and friends fail with `ESRCH` for host PIDs, `/proc/<pid>` of a
-  host process is `ENOENT`, `kill(-1)` reaches only the sandbox, and
-  `si_pid` shows 1 for init and 0 for a sender outside the sandbox.
+- **PID namespace**. The first process sees PID 1 and parent PID 0.
+  Other processes keep their host numbers so `fork`, `wait` and thread
+  bookkeeping agree. Klee translates PID arguments for common process
+  operations and presents virtual IDs in signals, Unix socket peer
+  credentials and ordinary reads of `/proc/<pid>/status` and `stat`.
+  This simulation is incomplete and cannot provide process isolation.
 
 - **User namespace**: Per-process UID/GID state tracks
   real/effective/saved/fs IDs. `setuid()` family updates internal state
@@ -331,9 +338,13 @@ works in another; `unshare(2)` splits them again.
 
 ### Steam Compatibility
 
-For launches with Steam runtime environment variables, Klee exposes
-overlay paths where the mount configuration permits them. Explicit
-mounts take precedence.
+Klee detects Steam through `SteamAppId`, `STEAM_RUNTIME`,
+`STEAM_COMPAT_DATA_PATH` or `PRESSURE_VESSEL_RUNTIME`. It exposes the
+following host paths when no mount covers them. There is one exception.
+With Steam and an ordinary writable `--dev /dev`, Klee shares host
+`/dev/shm` for overlay IPC. A read-only `/dev` or a later explicit
+`/dev/shm` mount takes precedence. To request private shared memory use
+`--dev /dev --tmpfs /dev/shm`.
 
 - `/dev/shm` (shared memory segments)
 - `$XDG_RUNTIME_DIR/steam-overlay-*` (overlay IPC)
@@ -341,8 +352,17 @@ mounts take precedence.
 - `gameoverlayrenderer.so` paths (`/usr/lib`, `/usr/lib64`, `/usr/lib32`,
   `~/.steam/ubuntu12_32/`, `~/.steam/ubuntu12_64/`)
 
-This allows the Steam overlay to function inside Klee-sandboxed
-containers without manual path configuration.
+Runtime links into `/run/host` resolve through the current launch's mount
+table. Klee no longer creates shared host symlinks there. It leaves any
+pre-existing host files or links in place.
+
+### Zypak Compatibility
+
+When Klee detects Zypak it enables user ID emulation and disables PID
+emulation for Chrome compatibility. A `flatpak-spawn` child inherits the
+caller's guest paths. `--sandbox-expose-path` keeps that view, and
+`--sandbox-expose-path-ro` marks the requested subtree read-only in the
+child's mount table. A failed exec restores the caller's view.
 
 ## Examples
 
@@ -358,7 +378,8 @@ klee --ro-bind / / --bind /home /home -- /bin/bash
 
 ### Pressure-Vessel Compatible
 
-This matches the typical command line used by Steam's pressure-vessel:
+This example uses options common in pressure-vessel launches. It writes
+the child PID record to `info.json`.
 
 ```sh
 klee \
@@ -373,7 +394,7 @@ klee \
     --die-with-parent \
     --new-session \
     --info-fd 3 \
-    -- /usr/bin/id
+    -- /usr/bin/id 3>info.json
 ```
 
 ### Docker Integration
@@ -456,23 +477,15 @@ The debug output includes:
 make test
 ```
 
-Runs 7 test suites covering:
-
-| Suite               | Tests | Coverage                              |
-|---------------------|-------|---------------------------------------|
-| test_cli            | 14    | CLI argument parsing                  |
-| test_radix_tree     | 11    | Compressed trie operations            |
-| test_mount_table    | 7     | Mount resolution and translation      |
-| test_path_resolve   | 8     | Path canonicalization                 |
-| test_pid_ns         | 7     | PID mapping                           |
-| test_user_ns        | 8     | UID/GID state simulation              |
-| test_fd_table       | 9     | File descriptor tracking              |
+The unit suites cover CLI parsing, path and mount resolution, process and
+descriptor bookkeeping, virtual IDs, both syscall ABIs and memory transfers.
 
 ### Integration Tests
 
 ```sh
 bash tests/test_integration.sh
 bash tests/test_steam.sh
+bash tests/test_regression.sh
 ```
 
 ### Comparison Testing
@@ -492,10 +505,19 @@ diff <(bwrap --bind / / -- /usr/bin/id) \
   and deletions are recorded as whiteouts, so lower layers are not
   modified. `--tmp-overlay` discards its changes when the session ends.
   Renaming a directory that still merges a lower layer fails with `EXDEV`,
-  as on overlayfs without
-  `redirect_dir`; `mv` copies it instead. `fchmod`, `fchown` and
-  `fsetxattr` on a read-only descriptor of a lower-layer file still reach
-  that file.
+  as on overlayfs without `redirect_dir`. Use a pathname for metadata
+  changes that require copy-up. An open descriptor still refers to the
+  original inode after copy-up. Klee returns `EROFS` for metadata changes
+  such as `fchmod`, `fchown`, `fsetxattr`, `fremovexattr` and `futimens` on a known lower
+  descriptor. Merged directories can report the backing directory's
+  owner and link count. Copy-up preserves supported user attributes,
+  with no guarantee for every extended attribute or ACL.
+- **File descriptors and mounts**. Hard links and renames across distinct
+  binds return `EXDEV` even on one host filesystem. For inherited or
+  received descriptors Klee uses the host path to infer the guest mount.
+  This can be ambiguous when several guest paths share a source.
+- **Temporary storage**. `--tmpfs` uses the space available on the backing
+  filesystem. `--size` does not limit disk usage.
 - **ptrace inside the sandbox** is not available: klee is already the
   tracer, so `strace`, `gdb`, crash handlers that attach to their own
   process, and `winedbg` get `EPERM` from `PTRACE_TRACEME`/`ATTACH`.
@@ -536,6 +558,7 @@ src/
     event.c                   Main epoll event loop
     memory.c                  Tracee memory read/write
     regs.c                    Register access abstraction
+    scratch.c                 Tracee argument mappings and reuse
 
   fs/                       Filesystem virtualization
     radix_tree.c              Compressed trie for mount lookups

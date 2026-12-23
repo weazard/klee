@@ -30,16 +30,15 @@ else
     fail "pressure-vessel cmdline (got: $output)"
 fi
 
-# Test: /dev/shm accessibility
-echo "--- /dev/shm access ---"
-output=$($KLEE \
-    --bind / / \
-    --tmpfs /dev/shm \
-    -- /bin/ls /dev/shm 2>/dev/null || true)
-if [ $? -eq 0 ]; then
-    pass "/dev/shm access"
+echo "--- Steam and Zypak mount views ---"
+if command -v python3 >/dev/null 2>&1; then
+    if python3 "$(dirname "$0")/test_compat_mounts.py" "$KLEE"; then
+        pass "runtime symlinks, Steam shared memory and Zypak child mounts"
+    else
+        fail "Steam and Zypak mount views"
+    fi
 else
-    fail "/dev/shm access"
+    echo "  SKIP: python3 unavailable (compatibility mount tests)"
 fi
 
 echo ""
