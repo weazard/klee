@@ -52,6 +52,18 @@ def runtime_mounts(tmp):
     assert not os.path.lexists(host), host
 
 
+def pressure_vessel_links(tmp):
+    # Steam Runtime 4 supplies the destination relative to the new root.
+    bwrap = tmp / "bwrap"
+    bwrap.symlink_to(KLEE)
+    cache = "etc/ld-x86_64-pc-linux-gnu.cache"
+    flags = ("--tmpfs", "/etc", "--symlink", "ld.so.cache", cache)
+    assert run(*flags, "--", "readlink", "/" + cache) == "ld.so.cache"
+    (tmp / "cache").write_text("runtime")
+    assert run("--", bwrap, *flags, "--ro-bind", tmp / "cache", "/etc/ld.so.cache",
+               "--", "cat", "/" + cache) == "runtime"
+
+
 def steam_shm():
     if not Path("/dev/shm").is_dir():
         return
@@ -126,5 +138,6 @@ else:
     KLEE = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory(prefix="klee-mounts.") as root:
         runtime_mounts(Path(root))
+        pressure_vessel_links(Path(root))
         steam_shm()
         zypak_mounts(Path(root))

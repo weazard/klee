@@ -90,7 +90,7 @@ and mount operations are processed from left to right.
 | `--proc DEST`             | 1         | Mount procfs at DEST                                  |
 | `--dev DEST`              | 1         | Mount devfs at DEST                                   |
 | `--dir DEST`              | 1         | Create missing directories and keep existing contents |
-| `--symlink SRC DEST`      | 2         | Create symlink DEST pointing to SRC                   |
+| `--symlink SRC DEST`      | 2         | Create a symlink to SRC. Relative DEST starts at the guest root. |
 | `--file FD DEST`          | 2         | Copy contents of file descriptor FD to DEST           |
 | `--bind-data FD DEST`     | 2         | Copy FD data to DEST and bind mount it                |
 | `--ro-bind-data FD DEST`  | 2         | Copy FD data to DEST and read-only bind mount it      |

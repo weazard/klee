@@ -316,6 +316,14 @@ static int apply_mount_op(KleeMountTable *mt, const KleeMountOp *op)
     const char *dest = op->dest;
     if (op->type == MOUNT_OVERLAY_SRC)
         return 0;
+    // Pressure-vessel gives some --symlink destinations relative to
+    // the new root. Leave the link text relative to its containing dir.
+    char rooted[PATH_MAX];
+    if (op->type == MOUNT_SYMLINK && dest && *dest && *dest != '/') {
+        if (snprintf(rooted, sizeof(rooted), "/%s", dest) >= (int)sizeof(rooted))
+            return -ENAMETOOLONG;
+        dest = rooted;
+    }
     if (!dest || dest[0] != '/')
         return -EINVAL;
     bool ro;
